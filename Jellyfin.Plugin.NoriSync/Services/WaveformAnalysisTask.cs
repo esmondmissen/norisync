@@ -28,6 +28,7 @@ public class WaveformAnalysisTask : IScheduledTask
     private readonly ILogger<WaveformAnalysisTask> _logger;
     private long _waveformTicks;
     private long _mixProfileTicks;
+    private int _peaksUnreported;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WaveformAnalysisTask"/> class.
@@ -95,6 +96,7 @@ public class WaveformAnalysisTask : IScheduledTask
         string? terminalError = null;
         Interlocked.Exchange(ref _waveformTicks, 0);
         Interlocked.Exchange(ref _mixProfileTicks, 0);
+        Interlocked.Exchange(ref _peaksUnreported, 0);
 
         var parallelOptions = new ParallelOptions
         {
@@ -124,7 +126,7 @@ public class WaveformAnalysisTask : IScheduledTask
 
                 var mtime = GetMtime(audio.Path);
                 var size = GetSize(audio.Path);
-                if (store.HasFreshWaveform(audio.Id, WaveformAnalyzer.Version, MixProfileAnalyzer.StoredVersion, mtime, size))
+                if (store.HasFreshWaveform(audio.Id, WaveformAnalyzer.Version, MixProfileAnalyzer.StoredVersion, TruePeakMeasurement.Version, mtime, size))
                 {
                     Interlocked.Increment(ref skipped);
                     tracker.IncrementSkipped();
@@ -160,14 +162,15 @@ public class WaveformAnalysisTask : IScheduledTask
 
             progress.Report(100);
             _logger.LogInformation(
-                "Waveform analysis run complete: processed={Processed} skipped={Skipped} failed={Failed} total={Total} concurrency={Concurrency} waveformCpu={WaveformSeconds:F1}s mixProfileCpu={MixProfileSeconds:F1}s",
+                "Waveform analysis run complete: processed={Processed} skipped={Skipped} failed={Failed} total={Total} concurrency={Concurrency} waveformCpu={WaveformSeconds:F1}s mixProfileCpu={MixProfileSeconds:F1}s peaksUnreported={PeaksUnreported}",
                 processed,
                 skipped,
                 failed,
                 total,
                 concurrency,
                 Stopwatch.GetElapsedTime(0, Interlocked.Read(ref _waveformTicks)).TotalSeconds,
-                Stopwatch.GetElapsedTime(0, Interlocked.Read(ref _mixProfileTicks)).TotalSeconds);
+                Stopwatch.GetElapsedTime(0, Interlocked.Read(ref _mixProfileTicks)).TotalSeconds,
+                Volatile.Read(ref _peaksUnreported));
         }
         catch (OperationCanceledException)
         {
@@ -227,7 +230,7 @@ public class WaveformAnalysisTask : IScheduledTask
             },
             cancellationToken).ConfigureAwait(false);
 
-        if (decoded == 0)
+        if (decoded.Samples == 0)
         {
             _logger.LogDebug("Decoded zero samples for {Name} ({Id})", audio.Name, audio.Id);
             return false;
@@ -256,8 +259,16 @@ public class WaveformAnalysisTask : IScheduledTask
             MixProfile = mixProfile,
             MixProfileVersion = mixProfileVersion,
             SourceMtime = mtime,
-            SourceSize = size >= 0 ? size : null
+            SourceSize = size >= 0 ? size : null,
+            TruePeak = decoded.TruePeak.Db,
+            TruePeakVersion = TruePeakMeasurement.StoredVersion(decoded.TruePeak)
         };
+        if (!decoded.TruePeak.Reported)
+        {
+            Interlocked.Increment(ref _peaksUnreported);
+            _logger.LogDebug("ffmpeg reported no true peak for {Name} ({Id})", audio.Name, audio.Id);
+        }
+
         store.Upsert(feature, ResolveLibraryIds(audio));
         return true;
     }

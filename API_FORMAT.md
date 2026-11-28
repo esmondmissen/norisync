@@ -106,6 +106,17 @@ This is what lets clients show the right cover for "albums" that are actually
 folders of singles, where each track has its own embedded artwork — without
 forcing extra requests for ordinary albums whose tracks share the album cover.
 
+**Loudness.** Tracks and albums carry `NormalizationGain` (§4.2 key 11, §4.3 key
+16): Jellyfin's own gain, in dB relative to −18 LUFS, by the rule its item DTO
+uses — `-18 − LUFS` when the Audio Normalization task measured the item (only
+libraries with *Enable LUFS scan*), else a `REPLAYGAIN_TRACK_GAIN` tag. That task
+saves without raising Jellyfin's item events, so the plugin compares every
+track's and album's gain with the one it last sent (when the task completes,
+every 30 minutes while it runs, and at startup) and records a `Modified` change
+for each that moved: a track arrives as a partial album, an album with its
+tracks. The first comparison after upgrading counts every gain as moved, so a
+client's existing cursor receives them all once — no full resync.
+
 Status codes: `200`, `400` (`libraryIds` missing), `403` (a requested library is
 not visible to the caller), `404` (a requested id is not a library — most often a
 `UserView` id was sent instead of the `CollectionFolder` id, which happens when
@@ -223,8 +234,8 @@ Query parameters:
 Response: `WaveformChangesResponse` (see §4.8).
 
 A row's `ProcessedAt` moves only when something in it changed: its waveform or
-its version, its descriptor or the descriptor's wire version, or the libraries
-it's served under. Re-analysing a track to the same bytes (a new analyser
+its version, its descriptor or the descriptor's wire version, its true peak, or
+the libraries it's served under. Re-analysing a track to the same bytes (a new analyser
 revision, a touched file) leaves it off the feed. A track is re-analysed when
 an analyser version, its file's modified time or its file's size changed.
 
@@ -268,7 +279,9 @@ JSON-only, **anonymous**. Returns `{ "Id": Guid, "Name": string, "Version": stri
 "TrackRequestsConfigured": bool, "AudioMuseInstalled": bool, "AudioMuseEnabled": bool,
 "AudioMuseVersion": string | null, "Features": string[] }`. Used for server discovery and
 version negotiation. `Features` names the optional APIs this build offers, so a client checks
-for one instead of comparing build numbers: `"playback"` (§3.20).
+for one instead of comparing build numbers: `"playback"` (§3.20), `"loudness"`
+(`NormalizationGain` on tracks and albums, reconciled as §3.1 describes; `TruePeak`
+on waveform rows, §4.9; `LoudnessScanLibraryIds`, §3.10).
 Older builds send no `Features`; read its absence as none.
 `LidarrConfigured` is `true` when **album requests** are available on either backend (named
 for Lidarr, the first): Lidarr's URL and key are set, or SoulSync's are with its
@@ -302,13 +315,15 @@ Response shape:
 
 ```json
 {
-  "AllowDownloads": true
+  "AllowDownloads": true,
+  "LoudnessScanLibraryIds": ["3c1f…"]
 }
 ```
 
 | Field | Type | Source |
 |-------|------|--------|
 | `AllowDownloads` | bool | `PermissionKind.EnableContentDownloading` on the user. |
+| `LoudnessScanLibraryIds` | Guid[] | The libraries (collection folders) visible to the user whose *Enable LUFS scan* option is on: the ones Jellyfin's Audio Normalization task measures. Absent from builds without `"loudness"`. |
 
 New fields will be added with the same additive rules as the MessagePack DTOs —
 clients should ignore unknown JSON properties. Returns `403` if the request
@@ -1053,7 +1068,29 @@ wishlist id: matched by title and artist) → `downloading` = `Downloading` with
 anything else `Searching`; else on the wishlist → `Queued`, with its `failure_reason` as
 `LastError` once tried; else off the wishlist (SoulSync drops the row when the file is
 published, before Jellyfin scans it) → `Importing` for an hour, then `Failed`. A wishlist that
-can't be read changes nothing.
+can't be read changes nothing. Between sweeps, Jellyfin's own `ItemAdded`/`ItemUpdated` events
+apply the same library rule to each audio item as it is added or its tags are read
+(`TrackRequestLibraryWatcher`), so a request clears the moment the song lands rather than on
+the next minute.
+
+### 3.22 AAC transcode encoder `/api/norisync/transcode/aac`
+
+`GET` (authenticated, JSON). Which FFmpeg encoder Jellyfin's AAC transcodes use right now, from
+Jellyfin's own `EncodingHelper.GetAudioEncoder` (`aac_at` when FFmpeg has AudioToolbox, else
+`libfdk_aac` when it has fdk, else the native `aac`):
+
+```json
+{ "Encoder": "libfdk_aac", "FfmpegVersion": "7.1.2", "ServerVersion": "12.4.0",
+  "Fingerprint": "libfdk_aac|ffmpeg 7.1.2|jellyfin 12.4.0" }
+```
+
+The encoder decides the priming, the frames it puts ahead of the audio (2048 measured for
+`libfdk_aac`; expected 1024 for `aac`, 2112 for `aac_at`). The client trims exactly that from
+every HLS transcode so it plays on the original's timeline. Jellyfin's mux stamps every stream's
+first PTS at 10.0 s, so the stream itself doesn't carry the priming. `Fingerprint` changes
+whenever the encoder setup can: another encoder, another FFmpeg build (an update, a custom path),
+another Jellyfin. A client that measured the priming re-measures when it changes. `FfmpegVersion`
+is null when Jellyfin reports none. Older plugins answer 404.
 
 ## 4. MessagePack DTO definitions
 
@@ -1086,11 +1123,12 @@ Tables below list each field with its `[Key(N)]` index.
 | 8 | DateTime | `DateAdded` | When the album first appeared in the library. |
 | 9 | bool | `TracksArePartial` | `true` on `/changes` when only some tracks of the album changed. Merge, don't replace. Always `false` on `/albums`. |
 | 10 | string? | `MusicBrainzReleaseGroupId` | MusicBrainz release-group id, sourced from Jellyfin's `ProviderIds["MusicBrainzReleaseGroup"]`. `null` when the album has no MusicBrainz metadata. This is the canonical "album" identifier used by Lidarr (`foreignAlbumId`) and by the plugin's `/api/norisync/lidarr/albums/{mbid}/tracks` and `/api/norisync/lidarr/covers/release-group/{rgid}` endpoints. |
+| 11 | float? | `NormalizationGain` | Album gain in dB relative to −18 LUFS (§3.1 › Loudness): `-18 − LUFS` of the album's tracks measured end to end. Jellyfin measures only albums of more than one track. Always written: `nil` means the server has none; an absent key means a plugin without the field. |
 
 ### 4.3 `SyncTrackDto`
 
-Audio-feature fields (`Bpm`, `KeyRoot`, `KeyMode`, `Lufs`) are **not part of
-this DTO**. The per-track waveform is served separately from
+Audio-feature fields (`Bpm`, `KeyRoot`, `KeyMode`) are **not part of this
+DTO**. The per-track waveform and true peak are served separately from
 `GET /api/norisync/waveform/changes` (§4.9).
 
 | Key | Type | Field | Notes |
@@ -1111,6 +1149,7 @@ this DTO**. The per-track waveform is served separately from
 | 13 | long? | `FileSize` | Media file size in bytes, from Jellyfin's library scan. `null` when Jellyfin has no size on record. |
 | 14 | string? | `MusicBrainzRecordingId` | MusicBrainz recording MBID from `ProviderIds["MusicBrainzRecording"]` (Picard's "MusicBrainz Track Id"). Recording-level, shared across releases — not the release-track id. `null` when the file isn't MusicBrainz-tagged. |
 | 15 | bool | `Explicit` | `true` when the track has a Jellyfin tag equal to `Explicit` (case-insensitive, surrounding whitespace ignored). The tag list itself is not sent. Tag edits save the item, so they flow through `/changes` as `Track Modified`. Tracks synced before this field existed decode it as `false` until re-fetched — clients should run one full sync after upgrading. |
+| 16 | float? | `NormalizationGain` | Track gain in dB relative to −18 LUFS (§3.1 › Loudness): measured (`-18 − LUFS`), else a `REPLAYGAIN_TRACK_GAIN` tag. Always written: `nil` means the server has none; an absent key means a plugin without the field. |
 
 ### 4.4 `SyncArtistDto`
 
@@ -1173,8 +1212,8 @@ this DTO**. The per-track waveform is served separately from
 > `ModelVersion` and `Embedding` fields are gone and the remaining keys were
 > renumbered (`ProcessedAt` → `[Key(1)]`, `SourceMtime` → `[Key(2)]`,
 > `Waveform` → `[Key(3)]`, `WaveformVersion` → `[Key(4)]`). Clients pinned to
-> the old `EmbeddingChangeDto` key indices must update. For LUFS, read
-> Jellyfin's native `BaseItem.LUFS` from the standard item DTO.
+> the old `EmbeddingChangeDto` key indices must update. Loudness gains are on
+> the track and album DTOs (§4.2, §4.3).
 
 | Key | Type | Field | Notes |
 |-----|------|-------|-------|
@@ -1186,9 +1225,17 @@ this DTO**. The per-track waveform is served separately from
 | 5 | byte[]? | `MixProfile` | 48-byte beat mix descriptor. See §4.11. `null` when the track is too short (< 8 s) or silent for one, or the row hasn't been analysed since the descriptor was added. |
 | 6 | string? | `MixProfileVersion` | Descriptor version, `"mixprofile-v1"`. Set whenever the track was analysed, even when `MixProfile` is `null`. Treat any other value as no descriptor. |
 | 7 | bool | `WaveformUnchanged` | `true` only for a client that sent `omitUnchangedWaveforms` (§3.4): `Waveform` was left out because the client already holds it — keep the stored one. |
+| 8 | float? | `TruePeak` | The source's true peak in dBTP: every channel at the source rate, 4× oversampled (ffmpeg `ebur128=peak=true`, in the same decode as the waveform), 0.1 dB steps. `null` for silence or a row not measured yet (`TruePeakVersion` tells which). Tells a client how far the track can be turned up before it clips. |
+| 9 | string? | `TruePeakVersion` | The peak's measurement, `"truepeak-v1"`, set whenever the row's peak was measured: with it, a `null` `TruePeak` is silence; without it, the row isn't measured yet — or its decode reported no peak, which is never sent as silence. A change to it alone re-sends the row. |
 
-Keys 5–7 are additive: a client that predates them ignores them, and a row
+Keys 5–9 are additive: a client that predates them ignores them, and a row
 from a server that predates them reads them as `null` / `false`.
+
+A row is stale until its peak was measured (`truepeak-v1`), so the first
+analysis run after upgrading decodes every track once more; the waveform and
+descriptor come out the same, and the row resurfaces on the feed with a bumped
+`ProcessedAt` for its peak alone — with `omitUnchangedWaveforms`, without its
+waveform.
 
 ### 4.10 `Waveform` binary layout
 

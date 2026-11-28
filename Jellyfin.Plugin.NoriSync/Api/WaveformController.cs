@@ -175,7 +175,9 @@ public class WaveformController : ControllerBase
             WaveformVersion = feature.WaveformVersion,
             WaveformUnchanged = unchanged,
             MixProfile = feature.MixProfile,
-            MixProfileVersion = MixProfileAnalyzer.WireVersion(feature.MixProfileVersion)
+            MixProfileVersion = MixProfileAnalyzer.WireVersion(feature.MixProfileVersion),
+            TruePeak = feature.TruePeak,
+            TruePeakVersion = TruePeakMeasurement.WireVersion(feature.TruePeakVersion)
         };
     }
 

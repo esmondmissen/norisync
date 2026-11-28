@@ -117,4 +117,12 @@ public class SyncTrackDto
     /// </summary>
     [Key(15)]
     public bool Explicit { get; set; }
+
+    /// <summary>
+    /// Gets or sets the track's normalization gain in dB, relative to −18 LUFS, by Jellyfin's own
+    /// rule (<see cref="Services.LoudnessGain"/>): measured by the Audio Normalization task, else
+    /// a <c>REPLAYGAIN_TRACK_GAIN</c> tag. <c>null</c> when Jellyfin has none.
+    /// </summary>
+    [Key(16)]
+    public float? NormalizationGain { get; set; }
 }

@@ -18,7 +18,7 @@ public class TrackFeatureStore : IDisposable
 {
     /// <summary>What <see cref="ReadRecord"/> reads, in its order.</summary>
     private const string RecordColumns =
-        "ItemId, SourceMtime, ProcessedAt, Waveform, WaveformVersion, MixProfile, MixProfileVersion, SourceSize, WaveformChangedAt";
+        "ItemId, SourceMtime, ProcessedAt, Waveform, WaveformVersion, MixProfile, MixProfileVersion, SourceSize, WaveformChangedAt, TruePeak, TruePeakVersion";
 
     private readonly SqliteConnection _connection;
     private readonly ILogger _logger;
@@ -55,8 +55,8 @@ public class TrackFeatureStore : IDisposable
     /// <see cref="TrackFeature.ProcessedAt"/> is stamped here, by <see cref="SyncClock"/>, as the
     /// row commits — it is what the waveform feed is paged by, and a stamp taken earlier could
     /// land behind a cursor a client was handed before the row was saved. It moves only when
-    /// something a client reads changed (the waveform, the descriptor, its wire version, the
-    /// libraries): an analyser revision re-decodes every track, and a stamp on each re-sent the
+    /// something a client reads changed (the waveform, the descriptor, its wire version, the true
+    /// peak, the libraries): an analyser revision re-decodes every track, and a stamp on each re-sent the
     /// whole library to every device. <see cref="TrackFeature.WaveformChangedAt"/> moves only
     /// with the waveform or the libraries (a client of a newly joined library never had it).
     /// </remarks>
@@ -75,7 +75,11 @@ public class TrackFeatureStore : IDisposable
                     || stored.Feature.WaveformVersion != feature.WaveformVersion;
                 var changed = waveformChanged
                     || !BytesEqual(stored!.Feature.MixProfile, feature.MixProfile)
-                    || MixProfileAnalyzer.WireVersion(stored.Feature.MixProfileVersion) != MixProfileAnalyzer.WireVersion(feature.MixProfileVersion);
+                    || MixProfileAnalyzer.WireVersion(stored.Feature.MixProfileVersion) != MixProfileAnalyzer.WireVersion(feature.MixProfileVersion)
+                    || stored.Feature.TruePeak != feature.TruePeak
+                    // A silent track's first measurement keeps its null peak; only the version
+                    // says it was measured, and a client must hear that.
+                    || stored.Feature.TruePeakVersion != feature.TruePeakVersion;
                 feature.ProcessedAt = changed ? stamp : stored!.Feature.ProcessedAt;
                 feature.WaveformChangedAt = waveformChanged ? stamp : stored!.Feature.WaveformChangedAt;
 
@@ -83,8 +87,8 @@ public class TrackFeatureStore : IDisposable
                 {
                     cmd.Transaction = tx;
                     cmd.CommandText = @"
-                        INSERT INTO TrackFeatures (ItemId, Waveform, WaveformVersion, MixProfile, MixProfileVersion, SourceMtime, SourceSize, ProcessedAt, WaveformChangedAt)
-                        VALUES ($itemId, $waveform, $waveformVersion, $mixProfile, $mixProfileVersion, $sourceMtime, $sourceSize, $processedAt, $waveformChangedAt)
+                        INSERT INTO TrackFeatures (ItemId, Waveform, WaveformVersion, MixProfile, MixProfileVersion, SourceMtime, SourceSize, ProcessedAt, WaveformChangedAt, TruePeak, TruePeakVersion)
+                        VALUES ($itemId, $waveform, $waveformVersion, $mixProfile, $mixProfileVersion, $sourceMtime, $sourceSize, $processedAt, $waveformChangedAt, $truePeak, $truePeakVersion)
                         ON CONFLICT(ItemId) DO UPDATE SET
                             Waveform = excluded.Waveform,
                             WaveformVersion = excluded.WaveformVersion,
@@ -93,7 +97,9 @@ public class TrackFeatureStore : IDisposable
                             SourceMtime = excluded.SourceMtime,
                             SourceSize = excluded.SourceSize,
                             ProcessedAt = excluded.ProcessedAt,
-                            WaveformChangedAt = excluded.WaveformChangedAt";
+                            WaveformChangedAt = excluded.WaveformChangedAt,
+                            TruePeak = excluded.TruePeak,
+                            TruePeakVersion = excluded.TruePeakVersion";
 
                     cmd.Parameters.AddWithValue("$itemId", feature.ItemId.ToString());
                     cmd.Parameters.AddWithValue("$waveform", (object?)feature.Waveform ?? DBNull.Value);
@@ -104,6 +110,8 @@ public class TrackFeatureStore : IDisposable
                     cmd.Parameters.AddWithValue("$sourceSize", (object?)feature.SourceSize ?? DBNull.Value);
                     cmd.Parameters.AddWithValue("$processedAt", feature.ProcessedAt.ToUnixTimeMilliseconds());
                     cmd.Parameters.AddWithValue("$waveformChangedAt", feature.WaveformChangedAt.ToUnixTimeMilliseconds());
+                    cmd.Parameters.AddWithValue("$truePeak", feature.TruePeak.HasValue ? (double)feature.TruePeak.Value : DBNull.Value);
+                    cmd.Parameters.AddWithValue("$truePeakVersion", (object?)feature.TruePeakVersion ?? DBNull.Value);
 
                     cmd.ExecuteNonQuery();
                 }
@@ -290,7 +298,7 @@ public class TrackFeatureStore : IDisposable
 
     /// <summary>
     /// Checks whether the track's analysis is up to date: the stored <c>WaveformVersion</c>,
-    /// <c>MixProfileVersion</c>, <c>SourceMtime</c> and <c>SourceSize</c> must all match, and
+    /// <c>MixProfileVersion</c>, <c>TruePeakVersion</c>, <c>SourceMtime</c> and <c>SourceSize</c> must all match, and
     /// the waveform blob must be non-null (a prior analysis failure may have left the column
     /// empty even though the version string was written). The mix descriptor itself may be
     /// null — a track too short or silent for one is analysed once, not every run.
@@ -303,10 +311,12 @@ public class TrackFeatureStore : IDisposable
     /// <param name="itemId">The Jellyfin item id.</param>
     /// <param name="waveformVersion">Expected waveform analyzer version.</param>
     /// <param name="mixProfileVersion">Expected mix descriptor version.</param>
+    /// <param name="truePeakVersion">Expected true-peak measurement version (its unreported marker
+    /// counts too: a decode that reported no peak isn't run again until the version moves).</param>
     /// <param name="sourceMtime">Current source file mtime in ticks.</param>
     /// <param name="sourceSize">Current source file size in bytes; negative when unknown (not compared).</param>
     /// <returns>True when a matching analysis exists.</returns>
-    public bool HasFreshWaveform(Guid itemId, string waveformVersion, string mixProfileVersion, long sourceMtime, long sourceSize)
+    public bool HasFreshWaveform(Guid itemId, string waveformVersion, string mixProfileVersion, string truePeakVersion, long sourceMtime, long sourceSize)
     {
         lock (_connectionLock)
         {
@@ -316,11 +326,14 @@ public class TrackFeatureStore : IDisposable
                 WHERE ItemId = $itemId
                   AND WaveformVersion = $waveformVersion
                   AND MixProfileVersion = $mixProfileVersion
+                  AND TruePeakVersion IN ($truePeakVersion, $truePeakUnreported)
                   AND SourceMtime = $sourceMtime
                   AND Waveform IS NOT NULL";
             cmd.Parameters.AddWithValue("$itemId", itemId.ToString());
             cmd.Parameters.AddWithValue("$waveformVersion", waveformVersion);
             cmd.Parameters.AddWithValue("$mixProfileVersion", mixProfileVersion);
+            cmd.Parameters.AddWithValue("$truePeakVersion", truePeakVersion);
+            cmd.Parameters.AddWithValue("$truePeakUnreported", TruePeakMeasurement.UnreportedVersion(truePeakVersion));
             cmd.Parameters.AddWithValue("$sourceMtime", sourceMtime);
             using (var reader = cmd.ExecuteReader())
             {
@@ -656,7 +669,9 @@ public class TrackFeatureStore : IDisposable
             MixProfileVersion = mixProfileVersion,
             SourceSize = reader.IsDBNull(7) ? null : reader.GetInt64(7),
             // A row from before the column: its waveform went out with its last stamp.
-            WaveformChangedAt = reader.IsDBNull(8) ? processedAt : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8))
+            WaveformChangedAt = reader.IsDBNull(8) ? processedAt : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8)),
+            TruePeak = reader.IsDBNull(9) ? null : (float)reader.GetDouble(9),
+            TruePeakVersion = reader.IsDBNull(10) ? null : reader.GetString(10)
         };
     }
 
@@ -720,6 +735,8 @@ public class TrackFeatureStore : IDisposable
         AddColumnIfMissing(existing, "MixProfileVersion", "TEXT");
         AddColumnIfMissing(existing, "SourceSize", "INTEGER");
         AddColumnIfMissing(existing, "WaveformChangedAt", "INTEGER");
+        AddColumnIfMissing(existing, "TruePeak", "REAL");
+        AddColumnIfMissing(existing, "TruePeakVersion", "TEXT");
 
         // Drop the embedding columns from databases written before embeddings were removed.
         // These were NOT NULL, so leaving them would break inserts that no longer supply them.

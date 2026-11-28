@@ -31,7 +31,9 @@ public class WaveformChangeDtoTests
             ["WaveformVersion"] = 4,
             ["MixProfile"] = 5,
             ["MixProfileVersion"] = 6,
-            ["WaveformUnchanged"] = 7
+            ["WaveformUnchanged"] = 7,
+            ["TruePeak"] = 8,
+            ["TruePeakVersion"] = 9
         };
 
         AssertKeyLayout(typeof(WaveformChangeDto), expected);
@@ -112,7 +114,7 @@ public class WaveformChangeDtoTests
     public void WaveformChangeDto_MixProfileIsAdditive_ForOldAndNewReaders()
     {
         // A row from before the descriptor (a five-element array) still reads, with the new
-        // fields null; and a new row is an eight-element array whose first five keys are unchanged.
+        // fields null; and a new row is a ten-element array whose first five keys are unchanged.
         var oldRow = MessagePackSerializer.Serialize(new object?[] { Guid.NewGuid(), DateTimeOffset.UtcNow, 7L, new byte[] { 1 }, "waveform-v5.6" });
         var read = MessagePackSerializer.Deserialize<WaveformChangeDto>(oldRow);
         Assert.Null(read.MixProfile);
@@ -122,10 +124,14 @@ public class WaveformChangeDtoTests
 
         var newRow = MessagePackSerializer.Serialize(new WaveformChangeDto { ItemId = Guid.NewGuid(), MixProfile = new byte[48], MixProfileVersion = "mixprofile-v1" });
         var fields = MessagePackSerializer.Deserialize<object?[]>(newRow);
-        Assert.Equal(8, fields.Length);
+        Assert.Equal(10, fields.Length);
         Assert.Equal("mixprofile-v1", fields[6]);
         Assert.Equal(new byte[48], fields[5]);
         Assert.Equal(false, fields[7]);
+        Assert.Null(fields[8]);
+        Assert.Null(fields[9]);
+        Assert.Null(read.TruePeak);
+        Assert.Null(read.TruePeakVersion);
     }
 
     [Fact]

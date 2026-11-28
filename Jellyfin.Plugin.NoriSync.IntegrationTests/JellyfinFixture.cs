@@ -17,6 +17,12 @@ public sealed class JellyfinFixture : IAsyncLifetime
     private IContainer? _container;
     private string? _stageRoot;
 
+    /// <summary>The seeded album's artist folder.</summary>
+    public const string SeedArtist = "Seed Artist";
+
+    /// <summary>The seeded album's folder name, which Jellyfin takes as its name.</summary>
+    public const string SeedAlbum = "Seed Album";
+
     public JellyfinApiClient Client { get; private set; } = null!;
     public Uri BaseAddress { get; private set; } = null!;
 
@@ -39,6 +45,12 @@ public sealed class JellyfinFixture : IAsyncLifetime
         var audioFilePath = Path.Combine(mediaDir, "test-track.wav");
         MediaSeeder.WriteSineWav(audioFilePath,
             sampleRate: 16000, seconds: 2, frequencyHz: 440);
+
+        // And one album (a folder of tracks), at two sample rates, for the sync feeds.
+        var albumDir = Path.Combine(mediaDir, SeedArtist, SeedAlbum);
+        Directory.CreateDirectory(albumDir);
+        MediaSeeder.WriteSineWav(Path.Combine(albumDir, "01 - One.wav"), sampleRate: 22050, seconds: 1, frequencyHz: 330);
+        MediaSeeder.WriteSineWav(Path.Combine(albumDir, "02 - Two.wav"), sampleRate: 32000, seconds: 1, frequencyHz: 550);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         await PluginStager.StageAsync(pluginProjectPath, pluginsDir, cts.Token);
@@ -92,7 +104,7 @@ public sealed class JellyfinFixture : IAsyncLifetime
             await Client.CompleteStartupWizardAsync(AdminUser, AdminPass, cts.Token);
 
             await Client.AddMusicLibraryAsync("/media/music", cts.Token);
-            await Client.WaitForAudioItemsAsync(minimum: 1, TimeSpan.FromMinutes(2), cts.Token);
+            await Client.WaitForAudioItemsAsync(minimum: 3, TimeSpan.FromMinutes(2), cts.Token);
         }
         catch
         {

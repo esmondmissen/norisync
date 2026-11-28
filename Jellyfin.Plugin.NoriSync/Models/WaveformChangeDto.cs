@@ -6,9 +6,9 @@ namespace Jellyfin.Plugin.NoriSync.Models;
 
 /// <summary>
 /// A single row in the waveform changes feed: the packed waveform blob and beat mix descriptor
-/// for one track, and the analyzer versions that produced them. Other acoustic features (LUFS, BPM, key) are intentionally
-/// absent — LUFS is on Jellyfin's native <c>BaseItem.LUFS</c>; BPM and key were dropped in the
-/// waveform-first redesign.
+/// for one track, the analyzer versions that produced them, and the track's true peak. Loudness
+/// itself is Jellyfin's (<c>NormalizationGain</c> on the track and album DTOs); BPM and key were
+/// dropped in the waveform-first redesign.
 /// </summary>
 [MessagePackObject]
 public class WaveformChangeDto
@@ -69,4 +69,21 @@ public class WaveformChangeDto
     /// </summary>
     [Key(7)]
     public bool WaveformUnchanged { get; set; }
+
+    /// <summary>
+    /// Gets or sets the source's true peak in dBTP (all channels at the source rate, 4×
+    /// oversampled, 0.1 dB steps), so a client can tell how far a track can be turned up before
+    /// it clips. Null for silence, or a row not measured yet.
+    /// </summary>
+    [Key(8)]
+    public float? TruePeak { get; set; }
+
+    /// <summary>
+    /// Gets or sets the measurement behind <see cref="TruePeak"/> (<c>"truepeak-v1"</c>), set
+    /// whenever the row's peak was measured. With it, a null <see cref="TruePeak"/> is silence;
+    /// without it, the row hasn't been measured yet. A client can't tell those apart from the
+    /// peak alone, and a silent track then read as "unknown" for its whole album.
+    /// </summary>
+    [Key(9)]
+    public string? TruePeakVersion { get; set; }
 }

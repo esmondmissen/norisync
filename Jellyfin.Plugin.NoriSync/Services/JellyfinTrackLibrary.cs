@@ -28,21 +28,27 @@ public sealed class JellyfinTrackLibrary : ITrackLibrary
     /// <inheritdoc />
     public bool Contains(string recordingMbid, string? title, string? artist, DateTimeOffset since)
     {
-        // The recording id lives under MusicBrainzRecording (Picard's "MusicBrainz Track Id"),
-        // not MusicBrainzTrack, which holds the release track id.
-        var tagged = _libraryManager.GetItemList(new InternalItemsQuery
+        // Jellyfin keeps a provider id as tagged and matches it case-sensitively, so the stored
+        // (lower-case) form misses an upper-case tag. A mixed-case tag is left to the watcher.
+        var stored = TrackRequestService.NormalizeMbid(recordingMbid) ?? recordingMbid.Trim();
+        foreach (var form in new[] { stored, stored.ToUpperInvariant() }.Distinct(StringComparer.Ordinal))
         {
-            IncludeItemTypes = new[] { BaseItemKind.Audio },
-            HasAnyProviderId = new Dictionary<string, string> { [MetadataProvider.MusicBrainzRecording.ToString()] = recordingMbid },
-            Recursive = true,
-            Limit = 1,
-        });
-        if (tagged.Count > 0)
-        {
-            return true;
+            // The recording id lives under MusicBrainzRecording (Picard's "MusicBrainz Track
+            // Id"), not MusicBrainzTrack, which holds the release track id.
+            var tagged = _libraryManager.GetItemList(new InternalItemsQuery
+            {
+                IncludeItemTypes = new[] { BaseItemKind.Audio },
+                HasAnyProviderId = new Dictionary<string, string> { [MetadataProvider.MusicBrainzRecording.ToString()] = form },
+                Recursive = true,
+                Limit = 1,
+            });
+            if (tagged.OfType<Audio>().Any(a => RequestedSong.IsFulfilledBy(a, recordingMbid, title, artist, since)))
+            {
+                return true;
+            }
         }
 
-        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist))
+        if (!RequestedSong.CanMatchByName(title, artist))
         {
             return false;
         }
@@ -53,6 +59,6 @@ public sealed class JellyfinTrackLibrary : ITrackLibrary
             MinDateCreated = since.UtcDateTime,
             Recursive = true,
         });
-        return added.OfType<Audio>().Any(a => TrackMatch.SameSong(a.Name, a.Artists, title, artist));
+        return added.OfType<Audio>().Any(a => RequestedSong.IsFulfilledBy(a, recordingMbid, title, artist, since));
     }
 }

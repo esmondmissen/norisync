@@ -33,9 +33,23 @@ namespace Jellyfin.Plugin.NoriSync.Api;
 public class ChangesController : ControllerBase
 {
     /// <summary>
+    /// What <c>GET /info</c> lists in <c>Features</c>: tracks and albums carry
+    /// <c>NormalizationGain</c>, gains the Audio Normalization task writes reach <c>/changes</c>,
+    /// waveform rows carry <c>TruePeak</c>, and <c>/user/settings</c> names the libraries Jellyfin
+    /// measures.
+    /// </summary>
+    private const string LoudnessFeature = "loudness";
+
+    /// <summary>
     /// Manifest GUID of the third-party AudioMuse AI Jellyfin plugin (NeptuneHub/audiomuse-ai-plugin).
     /// </summary>
     private static readonly Guid AudioMusePluginId = new("e3831be1-c025-4ebc-bc79-121ad0dfc4e1");
+
+    /// <summary>
+    /// Makes finding-or-adding a change window's memo entry atomic, so concurrent pages of one
+    /// window share one resolution.
+    /// </summary>
+    private static readonly object ChangeWindowCacheLock = new();
 
     /// <summary>
     /// Gets a logger. Resolved per use from request services to match this controller's existing
@@ -110,12 +124,6 @@ public class ChangesController : ControllerBase
             });
         }
 
-        // Artist records are read alongside albums and tracks so that artist deletions and
-        // renames reach clients at all. An artist otherwise only ever arrives as a side effect
-        // of an album that references it, which by definition never happens once it is gone.
-        var syncedTypes = new[] { TrackedItemType.Album, TrackedItemType.Track, TrackedItemType.Artist };
-        var changesResponse = store.GetChanges(sinceDate, untilDate, syncedTypes);
-
         var libraryManager = HttpContext.RequestServices.GetRequiredService<ILibraryManager>();
         var userDataManager = HttpContext.RequestServices.GetRequiredService<IUserDataManager>();
         var imageProcessor = HttpContext.RequestServices.GetRequiredService<IImageProcessor>();
@@ -128,121 +136,44 @@ public class ChangesController : ControllerBase
             return libraryError;
         }
 
+        var window = GetChangeWindow(store, sinceDate, untilDate, user, librarySet, libraryManager);
+
         var artistLookup = BuildArtistLookup(libraryManager);
         var referencedArtists = new Dictionary<Guid, MusicArtist>();
 
-        // Separate deletions from adds/modifies. For album-level changes we return the
-        // album's full track list (safety net for event gaps and album re-matches). For
-        // track-only changes we return just the flagged tracks and mark the payload as
-        // partial so the client merges rather than replaces.
-        var fullAlbumIds = new HashSet<Guid>();
-        var changedTracksByAlbum = new Dictionary<Guid, HashSet<Guid>>();
-        // Tombstones list only items that are still gone. Ids are derived from names and
-        // paths, so a rescan can delete an item and re-create it under the same id; a
-        // client applying that tombstone would drop a live item.
-        var deletedAlbumIds = new HashSet<Guid>();
-        var deletedTrackIds = new HashSet<Guid>();
-        var deletedArtistIds = new HashSet<Guid>();
-
-        foreach (var change in changesResponse.Changes)
+        // Carries a rename or metadata edit even when no album of theirs changed. Read per page,
+        // fresh, as the albums are.
+        foreach (var changedArtist in ChangeWindow.LoadArtists(libraryManager, window.ChangedArtistIds))
         {
-            if (change.ItemType == TrackedItemType.Album)
-            {
-                if (change.ChangeType == ChangeType.Deleted)
-                {
-                    if (libraryManager.GetItemById(change.ItemId) is not MusicAlbum)
-                    {
-                        deletedAlbumIds.Add(change.ItemId);
-                    }
-                }
-                else
-                {
-                    fullAlbumIds.Add(change.ItemId);
-                }
-            }
-            else if (change.ItemType == TrackedItemType.Track)
-            {
-                if (change.ChangeType == ChangeType.Deleted)
-                {
-                    if (libraryManager.GetItemById(change.ItemId) is not Audio)
-                    {
-                        deletedTrackIds.Add(change.ItemId);
-                    }
-                }
-                else
-                {
-                    var trackItem = libraryManager.GetItemById(change.ItemId);
-                    if (trackItem != null && (user == null || trackItem.IsVisible(user)))
-                    {
-                        var parentId = trackItem.ParentId;
-                        if (!changedTracksByAlbum.TryGetValue(parentId, out var set))
-                        {
-                            set = new HashSet<Guid>();
-                            changedTracksByAlbum[parentId] = set;
-                        }
-
-                        set.Add(change.ItemId);
-                    }
-                }
-            }
-            else if (change.ItemType == TrackedItemType.Artist)
-            {
-                if (change.ChangeType == ChangeType.Deleted)
-                {
-                    if (libraryManager.GetItemById(change.ItemId) is not MusicArtist)
-                    {
-                        deletedArtistIds.Add(change.ItemId);
-                    }
-                }
-                else if (libraryManager.GetItemById(change.ItemId) is MusicArtist changedArtist)
-                {
-                    // Carries a rename or metadata edit even when no album of theirs changed.
-                    referencedArtists.TryAdd(changedArtist.Id, changedArtist);
-                }
-            }
+            referencedArtists.TryAdd(changedArtist.Id, changedArtist);
         }
 
-        var albumIds = new HashSet<Guid>(fullAlbumIds);
-        foreach (var id in changedTracksByAlbum.Keys)
-        {
-            albumIds.Add(id);
-        }
+        var totalCount = window.AlbumIds.Count;
 
-        // Look up album items and sort by name
-        var albumItems = new List<MusicAlbum>();
-        foreach (var albumId in albumIds)
-        {
-            var item = libraryManager.GetItemById(albumId);
-            if (item is MusicAlbum album
-                && (user == null || album.IsVisible(user))
-                && (librarySet == null || IsItemInAnyLibrary(album, librarySet, libraryManager)))
-            {
-                albumItems.Add(album);
-            }
-        }
-
-        albumItems.Sort((a, b) => string.Compare(a.SortName, b.SortName, StringComparison.Ordinal));
-        var totalCount = albumItems.Count;
-
-        // Apply pagination
         limit = Math.Clamp(limit, 1, 200);
         startIndex = Math.Max(startIndex, 0);
-        var pagedItems = albumItems.Skip(startIndex).Take(limit).ToList();
 
-        // Build DTOs for the paged subset
+        // Gone since the window was resolved: the page is one short, as on /albums.
+        var pageAlbums = window.AlbumIds.Skip(startIndex).Take(limit)
+            .Select(id => libraryManager.GetItemById(id)).OfType<MusicAlbum>().ToList();
+        var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager);
+
         var albums = new List<SyncAlbumDto>();
-        foreach (var album in pagedItems)
+        foreach (var album in pageAlbums)
         {
-            var isFullAlbum = fullAlbumIds.Contains(album.Id);
+            // For album-level changes the album's full track list goes (safety net for event gaps
+            // and album re-matches); for track-only changes just the flagged tracks, marked
+            // partial so the client merges rather than replaces.
+            var isFullAlbum = window.FullAlbumIds.Contains(album.Id);
             HashSet<Guid>? trackFilter = null;
-            if (!isFullAlbum && changedTracksByAlbum.TryGetValue(album.Id, out var changedTracks))
+            if (!isFullAlbum && window.ChangedTracksByAlbum.TryGetValue(album.Id, out var changedTracks))
             {
                 trackFilter = changedTracks;
             }
 
             var albumPrimary = album.GetImageInfo(MediaBrowser.Model.Entities.ImageType.Primary, 0);
 
-            var tracks = GetTracks(album, user, libraryManager, userDataManager, imageProcessor, albumPrimary, artistLookup, referencedArtists, trackFilter);
+            var tracks = GetTracks(pageTracks.GetValueOrDefault(album.Id), user, userDataManager, imageProcessor, albumPrimary, artistLookup, referencedArtists, libraryManager, trackFilter);
 
             // A partial album with no visible tracks after filtering carries no useful
             // information — skip it rather than emitting an empty delta.
@@ -251,30 +182,10 @@ public class ChangesController : ControllerBase
                 continue;
             }
 
-            albums.Add(new SyncAlbumDto
-            {
-                Id = album.Id,
-                Name = album.Name ?? string.Empty,
-                SortName = album.SortName ?? string.Empty,
-                ReleaseYear = album.ProductionYear,
-                Description = album.Overview,
-                AlbumArtistIds = ResolveArtistIds(album.AlbumArtists, artistLookup, referencedArtists, libraryManager),
-                Genres = SplitGenres(album.Genres),
-                Tracks = tracks,
-                DateAdded = album.DateCreated,
-                TracksArePartial = !isFullAlbum,
-                MusicBrainzReleaseGroupId = GetMusicBrainzReleaseGroupId(album)
-            });
+            albums.Add(BuildAlbumDto(album, () => tracks, tracksArePartial: !isFullAlbum, artistLookup, referencedArtists, libraryManager));
         }
 
-        var artists = referencedArtists.Values.Select(a => new SyncArtistDto
-        {
-            Id = a.Id,
-            Name = a.Name ?? string.Empty,
-            SortName = a.SortName ?? string.Empty,
-            Description = a.Overview,
-            MusicBrainzId = GetMusicBrainzArtistId(a)
-        }).ToList();
+        var artists = referencedArtists.Values.Select(BuildArtistDto).ToList();
 
         var response = new SyncAlbumsResponse
         {
@@ -282,9 +193,9 @@ public class ChangesController : ControllerBase
             StartIndex = startIndex,
             Albums = albums,
             Artists = artists,
-            DeletedAlbumIds = deletedAlbumIds.ToList(),
-            DeletedTrackIds = deletedTrackIds.ToList(),
-            DeletedArtistIds = deletedArtistIds.ToList()
+            DeletedAlbumIds = window.DeletedAlbumIds,
+            DeletedTrackIds = window.DeletedTrackIds,
+            DeletedArtistIds = window.DeletedArtistIds
         };
 
         if (Request.Headers.Accept.Any(h => h != null && h.Contains("application/x-msgpack", StringComparison.OrdinalIgnoreCase)))
@@ -360,7 +271,7 @@ public class ChangesController : ControllerBase
             AudioMuseEnabled = audioMuse?.IsEnabledAndSupported ?? false,
             AudioMuseVersion = audioMuse?.Version.ToString(),
             // What this build's API offers, so a client needn't infer it from the version.
-            Features = new[] { PlaybackSyncController.Feature }
+            Features = new[] { PlaybackSyncController.Feature, LoudnessFeature }
         });
     }
 
@@ -409,9 +320,18 @@ public class ChangesController : ControllerBase
         var allowDownloads = user.Permissions
             .FirstOrDefault(p => p.Kind == PermissionKind.EnableContentDownloading)?.Value ?? false;
 
+        // The libraries Jellyfin's Audio Normalization task measures ("Enable LUFS scan"), among
+        // the ones this user can see: the same selection as the task's own.
+        var libraryManager = HttpContext.RequestServices.GetRequiredService<ILibraryManager>();
+        var loudnessScanLibraryIds = libraryManager.RootFolder.Children
+            .Where(library => library.IsVisible(user) && libraryManager.GetLibraryOptions(library).EnableLUFSScan)
+            .Select(library => library.Id)
+            .ToArray();
+
         return Ok(new
         {
-            AllowDownloads = allowDownloads
+            AllowDownloads = allowDownloads,
+            LoudnessScanLibraryIds = loudnessScanLibraryIds
         });
     }
 
@@ -482,44 +402,29 @@ public class ChangesController : ControllerBase
         var scopedAlbumIds = GetScopedAlbumIds(user, librarySet, libraryManager);
         var totalCount = scopedAlbumIds.Count;
 
-        var albums = new List<SyncAlbumDto>();
-        foreach (var albumId in scopedAlbumIds.Skip(startIndex).Take(limit))
-        {
-            // Only the id list is memoised; every page resolves its albums fresh, so metadata
-            // edits are never served stale. An album deleted inside the memo window resolves to
-            // null and is skipped — the page is one short until the memo expires, which is
-            // self-correcting and far cheaper than invalidating on every library event.
-            if (libraryManager.GetItemById(albumId) is not MusicAlbum album)
-            {
-                continue;
-            }
+        // Only the id list is memoised; every page resolves its albums fresh, so metadata
+        // edits are never served stale. An album deleted inside the memo window resolves to
+        // null and is skipped — the page is one short until the memo expires, which is
+        // self-correcting and far cheaper than invalidating on every library event.
+        var pageAlbums = scopedAlbumIds.Skip(startIndex).Take(limit)
+            .Select(id => libraryManager.GetItemById(id)).OfType<MusicAlbum>().ToList();
+        var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager);
 
+        var albums = new List<SyncAlbumDto>();
+        foreach (var album in pageAlbums)
+        {
             var albumPrimary = album.GetImageInfo(MediaBrowser.Model.Entities.ImageType.Primary, 0);
 
-            albums.Add(new SyncAlbumDto
-            {
-                Id = album.Id,
-                Name = album.Name ?? string.Empty,
-                SortName = album.SortName ?? string.Empty,
-                ReleaseYear = album.ProductionYear,
-                Description = album.Overview,
-                AlbumArtistIds = ResolveArtistIds(album.AlbumArtists, artistLookup, referencedArtists, libraryManager),
-                Genres = SplitGenres(album.Genres),
-                Tracks = GetTracks(album, user, libraryManager, userDataManager, imageProcessor, albumPrimary, artistLookup, referencedArtists),
-                DateAdded = album.DateCreated,
-                TracksArePartial = false,
-                MusicBrainzReleaseGroupId = GetMusicBrainzReleaseGroupId(album)
-            });
+            albums.Add(BuildAlbumDto(
+                album,
+                () => GetTracks(pageTracks.GetValueOrDefault(album.Id), user, userDataManager, imageProcessor, albumPrimary, artistLookup, referencedArtists, libraryManager),
+                tracksArePartial: false,
+                artistLookup,
+                referencedArtists,
+                libraryManager));
         }
 
-        var artists = referencedArtists.Values.Select(a => new SyncArtistDto
-        {
-            Id = a.Id,
-            Name = a.Name ?? string.Empty,
-            SortName = a.SortName ?? string.Empty,
-            Description = a.Overview,
-            MusicBrainzId = GetMusicBrainzArtistId(a)
-        }).ToList();
+        var artists = referencedArtists.Values.Select(BuildArtistDto).ToList();
 
         if (totalCount == 0)
         {
@@ -875,6 +780,46 @@ public class ChangesController : ControllerBase
         return lookup;
     }
 
+    // An album as /changes and /albums both send it: only its tracks, and whether they are all
+    // of them, differ. `tracks` runs after the album artists resolve, as both feeds always have:
+    // each adds to `referencedArtists`, whose order is the response's artist order.
+    internal static SyncAlbumDto BuildAlbumDto(
+        MusicAlbum album,
+        Func<List<SyncTrackDto>> tracks,
+        bool tracksArePartial,
+        ArtistNameLookup artistLookup,
+        Dictionary<Guid, MusicArtist> referencedArtists,
+        ILibraryManager libraryManager)
+    {
+        return new SyncAlbumDto
+        {
+            Id = album.Id,
+            Name = album.Name ?? string.Empty,
+            SortName = album.SortName ?? string.Empty,
+            ReleaseYear = album.ProductionYear,
+            Description = album.Overview,
+            AlbumArtistIds = ResolveArtistIds(album.AlbumArtists, artistLookup, referencedArtists, libraryManager),
+            Genres = SplitGenres(album.Genres),
+            Tracks = tracks(),
+            DateAdded = album.DateCreated,
+            TracksArePartial = tracksArePartial,
+            MusicBrainzReleaseGroupId = GetMusicBrainzReleaseGroupId(album),
+            NormalizationGain = Services.LoudnessGain.Of(album)
+        };
+    }
+
+    internal static SyncArtistDto BuildArtistDto(MusicArtist artist)
+    {
+        return new SyncArtistDto
+        {
+            Id = artist.Id,
+            Name = artist.Name ?? string.Empty,
+            SortName = artist.SortName ?? string.Empty,
+            Description = artist.Overview,
+            MusicBrainzId = GetMusicBrainzArtistId(artist)
+        };
+    }
+
     private static string? GetMusicBrainzArtistId(MusicArtist artist)
     {
         return artist.ProviderIds.TryGetValue(MediaBrowser.Model.Entities.MetadataProvider.MusicBrainzArtist.ToString(), out var id)
@@ -950,28 +895,22 @@ public class ChangesController : ControllerBase
         return result;
     }
 
+    // `trackItems`: the album's tracks, from `PageTracks.Load`; null for none.
     private static List<SyncTrackDto> GetTracks(
-        MusicAlbum album,
+        IReadOnlyList<BaseItem>? trackItems,
         User? user,
-        ILibraryManager libraryManager,
         IUserDataManager userDataManager,
         IImageProcessor imageProcessor,
         ItemImageInfo? albumPrimary,
         ArtistNameLookup artistLookup,
         Dictionary<Guid, MusicArtist> referencedArtists,
+        ILibraryManager libraryManager,
         HashSet<Guid>? trackIdFilter = null)
     {
-        var trackItems = libraryManager.GetItemList(new InternalItemsQuery
-        {
-            User = user,
-            ParentId = album.Id,
-            IncludeItemTypes = new[] { BaseItemKind.Audio },
-            Recursive = true
-        });
-
         var tracks = new List<SyncTrackDto>();
         var seenTrackIds = new HashSet<Guid>();
-        foreach (var item in trackItems)
+        var now = DateTime.UtcNow;
+        foreach (var item in trackItems ?? (IReadOnlyList<BaseItem>)Array.Empty<BaseItem>())
         {
             if (item is not Audio audio)
             {
@@ -1003,7 +942,7 @@ public class ChangesController : ControllerBase
                 }
             }
 
-            var audioStream = audio.GetMediaStreams()?.FirstOrDefault(s => s.Type == MediaBrowser.Model.Entities.MediaStreamType.Audio);
+            var (streamCodec, sampleRate) = TrackStreamFacts.Get(audio, now, TrackStreamFacts.ReadFirstAudioStream);
 
             tracks.Add(new SyncTrackDto
             {
@@ -1013,8 +952,8 @@ public class ChangesController : ControllerBase
                 ArtistIds = ResolveArtistIds(audio.Artists, artistLookup, referencedArtists, libraryManager),
                 Liked = liked,
                 RuntimeTicks = audio.RunTimeTicks ?? 0,
-                Container = ResolveCodec(audioStream, audio.Container),
-                SampleRate = audioStream?.SampleRate,
+                Container = ResolveCodec(streamCodec, audio.Container),
+                SampleRate = sampleRate,
                 IndexNumber = audio.IndexNumber,
                 ParentIndexNumber = audio.ParentIndexNumber,
                 PlayCount = playCount,
@@ -1022,7 +961,8 @@ public class ChangesController : ControllerBase
                 CoverTag = ResolveTrackCoverTag(audio, albumPrimary, imageProcessor),
                 FileSize = audio.Size,
                 MusicBrainzRecordingId = GetMusicBrainzRecordingId(audio),
-                Explicit = IsExplicit(audio.Tags)
+                Explicit = IsExplicit(audio.Tags),
+                NormalizationGain = Services.LoudnessGain.Of(audio)
             });
         }
 
@@ -1083,11 +1023,11 @@ public class ChangesController : ControllerBase
         return false;
     }
 
-    private static string ResolveCodec(MediaBrowser.Model.Entities.MediaStream? audioStream, string? container)
+    private static string ResolveCodec(string? streamCodec, string? container)
     {
-        if (!string.IsNullOrWhiteSpace(audioStream?.Codec))
+        if (!string.IsNullOrWhiteSpace(streamCodec))
         {
-            return audioStream!.Codec!;
+            return streamCodec;
         }
 
         if (string.IsNullOrWhiteSpace(container))
@@ -1298,6 +1238,90 @@ public class ChangesController : ControllerBase
         cache.Set(cacheKey, (IReadOnlyList<Guid>)ids, TimeSpan.FromSeconds(60));
 
         return ids;
+    }
+
+    /// <summary>
+    /// Resolves a <c>/changes</c> window once for all its pages. A client pages one window with
+    /// the same <c>since</c> and <c>until</c> (a resumed pass too: its checkpoint keeps both),
+    /// and the log is closed at <c>until</c>, so the window's decisions are memoised with its
+    /// ids (see <see cref="ChangeWindow"/>): every page of a pass agrees on them.
+    /// Requests that arrive while it is being resolved (a client's retry) wait for that
+    /// resolution rather than starting their own.
+    /// </summary>
+    /// <param name="store">The change store.</param>
+    /// <param name="since">The window's lower bound.</param>
+    /// <param name="until">The window's upper bound; an open window is resolved per request.</param>
+    /// <param name="user">The requesting user, or null.</param>
+    /// <param name="librarySet">The requested library scope.</param>
+    /// <param name="libraryManager">The library manager.</param>
+    /// <returns>The window.</returns>
+    private ChangeWindow GetChangeWindow(
+        ChangeTrackingStore store,
+        DateTimeOffset? since,
+        DateTimeOffset? until,
+        User? user,
+        HashSet<Guid> librarySet,
+        ILibraryManager libraryManager)
+    {
+        // Artist records are read alongside albums and tracks so that artist deletions and
+        // renames reach clients at all. An artist otherwise only ever arrives as a side effect
+        // of an album that references it, which by definition never happens once it is gone.
+        var syncedTypes = new[] { TrackedItemType.Album, TrackedItemType.Track, TrackedItemType.Artist };
+        ChangeWindow Resolve() => ChangeWindow.Resolve(
+            store.GetChangedItems(since, until, syncedTypes),
+            libraryManager,
+            user,
+            album => IsItemInAnyLibrary(album, librarySet, libraryManager));
+
+        if (!until.HasValue)
+        {
+            return Resolve();
+        }
+
+        var cache = HttpContext.RequestServices.GetRequiredService<IMemoryCache>();
+        var cacheKey = BuildChangeWindowCacheKey(user?.Id ?? Guid.Empty, librarySet, since, until.Value);
+        Lazy<ChangeWindow> entry;
+        lock (ChangeWindowCacheLock)
+        {
+            entry = cache.GetOrCreate(cacheKey, cacheEntry =>
+            {
+                // Sliding, so a slow client's paging keeps it; capped, so a window resolved
+                // before a library edit isn't served for ever.
+                cacheEntry.SlidingExpiration = TimeSpan.FromMinutes(5);
+                cacheEntry.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(30);
+                return new Lazy<ChangeWindow>(Resolve, System.Threading.LazyThreadSafetyMode.ExecutionAndPublication);
+            })!;
+        }
+
+        try
+        {
+            return entry.Value;
+        }
+        catch
+        {
+            // A Lazy keeps its exception: never memoise a failure.
+            cache.Remove(cacheKey);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Builds the memo key for a <c>/changes</c> window. Library ids are sorted, as for the album
+    /// scope.
+    /// </summary>
+    /// <param name="userId">The requesting user's id, or <see cref="Guid.Empty"/>.</param>
+    /// <param name="librarySet">The requested library scope.</param>
+    /// <param name="since">The window's lower bound, or null for the whole log.</param>
+    /// <param name="until">The window's upper bound.</param>
+    /// <returns>A cache key.</returns>
+    internal static string BuildChangeWindowCacheKey(Guid userId, HashSet<Guid> librarySet, DateTimeOffset? since, DateTimeOffset until)
+    {
+        var libraries = librarySet.ToList();
+        libraries.Sort();
+
+        return string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"norisync:changewindow:{userId}:{string.Join(',', libraries)}:{since?.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "all"}:{until.ToUnixTimeMilliseconds()}");
     }
 
     /// <summary>

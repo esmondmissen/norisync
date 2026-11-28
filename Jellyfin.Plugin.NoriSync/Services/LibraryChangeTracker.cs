@@ -555,8 +555,8 @@ public class LibraryChangeTracker : IHostedService, IDisposable
         var now = DateTimeOffset.UtcNow;
         var syntheticChanges = new List<ChangeRecord>();
 
-        ReconcileType(store, TrackedItemType.Track, BaseItemKind.Audio, isFirstRun, now, syntheticChanges);
-        ReconcileType(store, TrackedItemType.Album, BaseItemKind.MusicAlbum, isFirstRun, now, syntheticChanges);
+        var liveTracks = ReconcileType(store, TrackedItemType.Track, BaseItemKind.Audio, isFirstRun, now, syntheticChanges);
+        var liveAlbums = ReconcileType(store, TrackedItemType.Album, BaseItemKind.MusicAlbum, isFirstRun, now, syntheticChanges);
         ReconcileType(store, TrackedItemType.Playlist, BaseItemKind.Playlist, isFirstRun, now, syntheticChanges);
 
         // Artists are tracked on the live event path (GetTrackedItemType) but were never
@@ -570,6 +570,17 @@ public class LibraryChangeTracker : IHostedService, IDisposable
         BackfillFeatureLibraries();
 
         ReconcileArtistResolution(store, isFirstRun);
+
+        // Gains the Audio Normalization task wrote while the plugin wasn't loaded, read off the
+        // items already in hand rather than a second walk of the library.
+        try
+        {
+            LoudnessReconciler.Reconcile(store, liveTracks, liveAlbums, bootstrap: isFirstRun, _logger);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "NoriSync loudness reconciliation at startup failed; the next Audio Normalization run retries");
+        }
 
         if (isFirstRun)
         {
@@ -599,7 +610,7 @@ public class LibraryChangeTracker : IHostedService, IDisposable
         }
     }
 
-    private void ReconcileType(
+    private IReadOnlyList<BaseItem> ReconcileType(
         ChangeTrackingStore store,
         TrackedItemType trackedType,
         BaseItemKind itemKind,
@@ -673,6 +684,7 @@ public class LibraryChangeTracker : IHostedService, IDisposable
         }
 
         store.ReplaceKnownItems(trackedType, newSnapshot);
+        return liveItems;
     }
 
     /// <summary>
@@ -1084,7 +1096,7 @@ public class LibraryChangeTracker : IHostedService, IDisposable
             orphaned);
     }
 
-    private static ChangeRecord BuildSyntheticChange(BaseItem item, TrackedItemType trackedType, ChangeType changeType, DateTimeOffset timestamp)
+    internal static ChangeRecord BuildSyntheticChange(BaseItem item, TrackedItemType trackedType, ChangeType changeType, DateTimeOffset timestamp)
     {
         var record = new ChangeRecord
         {

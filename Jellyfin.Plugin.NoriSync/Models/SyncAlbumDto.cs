@@ -84,4 +84,12 @@ public class SyncAlbumDto
     /// </summary>
     [Key(10)]
     public string? MusicBrainzReleaseGroupId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the album's normalization gain in dB, relative to −18 LUFS
+    /// (<see cref="Services.LoudnessGain"/>). Jellyfin measures it over the album's tracks played
+    /// end to end, only for albums of more than one track. <c>null</c> when it has none.
+    /// </summary>
+    [Key(11)]
+    public float? NormalizationGain { get; set; }
 }

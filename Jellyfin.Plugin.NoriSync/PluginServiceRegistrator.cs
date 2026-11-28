@@ -17,6 +17,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         serviceCollection.AddHostedService<LibraryChangeTracker>();
+        serviceCollection.AddHostedService<LoudnessReconciler>();
+        serviceCollection.AddHostedService<TrackRequestLibraryWatcher>();
         serviceCollection.AddSingleton<FfmpegAudioDecoder>();
         serviceCollection.AddSingleton<AudioInfoProbe>();
         serviceCollection.AddSingleton<ArtworkProbe>();

@@ -145,6 +145,19 @@ public sealed class JellyfinApiClient : IDisposable
         }
     }
 
+    /// <summary>GETs an authenticated JSON endpoint and returns the parsed body.</summary>
+    public async Task<System.Text.Json.JsonDocument> GetJsonAsync(string pathAndQuery, CancellationToken ct)
+    {
+        using var resp = await _http.GetAsync(pathAndQuery, ct);
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"GET {pathAndQuery} returned {(int)resp.StatusCode}: {body}");
+        }
+
+        return System.Text.Json.JsonDocument.Parse(body);
+    }
+
     public async Task<int> GetTrackedChangesCountAsync(CancellationToken ct)
     {
         using var resp = await _http.GetAsync("/api/norisync/status", ct);

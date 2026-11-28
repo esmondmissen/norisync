@@ -56,10 +56,13 @@ public sealed class ArtistNameLookup
     /// <returns>The lookup.</returns>
     public static ArtistNameLookup FromLibrary(ILibraryManager libraryManager)
     {
+        // Name, id and parent are columns. With the default options this whole-server list,
+        // rebuilt every minute, made a page now and then much slower than the rest.
         var artistItems = libraryManager.GetItemList(new InternalItemsQuery
         {
             IncludeItemTypes = new[] { BaseItemKind.MusicArtist },
-            Recursive = true
+            Recursive = true,
+            DtoOptions = ItemQueryOptions.ColumnsOnly()
         });
 
         var artists = new List<(string Name, Guid Id, bool IsAccessedByName)>(artistItems.Count);

@@ -5,9 +5,9 @@ namespace Jellyfin.Plugin.NoriSync.Models;
 
 /// <summary>
 /// Persisted audio features for a single track: the waveform analysis bytes, the beat mix
-/// descriptor, and the analyzer versions that produced them. Other acoustic features (LUFS, BPM, key) are intentionally
-/// absent — LUFS lives on Jellyfin's native <c>BaseItem.LUFS</c> and the others were dropped
-/// in favor of a leaner waveform-first contract.
+/// descriptor, the true peak, and the versions that produced them. Loudness itself is Jellyfin's
+/// (<c>BaseItem.LUFS</c> / <c>NormalizationGain</c>, sent on the track and album DTOs); BPM and
+/// key were dropped in favor of a leaner waveform-first contract.
 /// </summary>
 public class TrackFeature
 {
@@ -67,4 +67,17 @@ public class TrackFeature
     /// A client whose cursor is past it already holds this waveform.
     /// </summary>
     public DateTimeOffset WaveformChangedAt { get; set; }
+
+    /// <summary>
+    /// Gets or sets the source's true peak in dBTP (all channels, 4× oversampled). Null for
+    /// silence, or when the decode reported none.
+    /// </summary>
+    public float? TruePeak { get; set; }
+
+    /// <summary>
+    /// Gets or sets the measurement that produced <see cref="TruePeak"/>
+    /// (<see cref="Services.TruePeakMeasurement.Version"/>); null for a row analysed before peaks
+    /// were measured, which makes it stale.
+    /// </summary>
+    public string? TruePeakVersion { get; set; }
 }

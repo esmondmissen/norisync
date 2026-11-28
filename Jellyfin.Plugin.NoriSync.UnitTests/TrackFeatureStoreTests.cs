@@ -121,7 +121,7 @@ public sealed class TrackFeatureStoreTests : IDisposable
             waveformVersion: "waveform-v5.6");
         _store.Upsert(feature, Array.Empty<Guid>());
 
-        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, feature.SourceMtime, -1));
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, feature.SourceMtime, -1));
     }
 
     [Fact]
@@ -134,9 +134,9 @@ public sealed class TrackFeatureStoreTests : IDisposable
             mixProfileVersion: MixProfileAnalyzer.Version);
         _store.Upsert(feature, Array.Empty<Guid>());
 
-        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
-        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.5", MixProfileAnalyzer.Version, 100, -1));
-        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 101, -1));
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.5", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 101, -1));
     }
 
     [Fact]
@@ -152,10 +152,10 @@ public sealed class TrackFeatureStoreTests : IDisposable
             _store.Upsert(feature, Array.Empty<Guid>());
         }
 
-        Assert.False(_store.HasFreshWaveform(none.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
-        Assert.False(_store.HasFreshWaveform(older.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
-        Assert.True(_store.HasFreshWaveform(current.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
-        Assert.False(_store.HasFreshWaveform(current.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 101, -1));
+        Assert.False(_store.HasFreshWaveform(none.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        Assert.False(_store.HasFreshWaveform(older.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        Assert.True(_store.HasFreshWaveform(current.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        Assert.False(_store.HasFreshWaveform(current.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 101, -1));
     }
 
     [Fact]
@@ -165,7 +165,7 @@ public sealed class TrackFeatureStoreTests : IDisposable
         var feature = MakeFeature(waveform: new byte[] { 1 }, waveformVersion: "waveform-v5.6", sourceMtime: 100, mixProfileVersion: MixProfileAnalyzer.Version);
         _store.Upsert(feature, Array.Empty<Guid>());
 
-        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
     }
 
     [Fact]
@@ -212,9 +212,9 @@ public sealed class TrackFeatureStoreTests : IDisposable
         feature.SourceSize = 5_000;
         _store.Upsert(feature, Array.Empty<Guid>());
 
-        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, 5_000));
-        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, 5_001));
-        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1), "an unreadable size isn't compared");
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, 5_000));
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, 5_001));
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1), "an unreadable size isn't compared");
     }
 
     [Fact]
@@ -226,9 +226,9 @@ public sealed class TrackFeatureStoreTests : IDisposable
         _store.Upsert(feature, Array.Empty<Guid>());
         Assert.Null(_store.Get(feature.ItemId)!.SourceSize);
 
-        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, 7_000));
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, 7_000));
         Assert.Equal(7_000, _store.Get(feature.ItemId)!.SourceSize);
-        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, 7_001));
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, 7_001));
     }
 
     [Fact]
@@ -254,6 +254,88 @@ public sealed class TrackFeatureStoreTests : IDisposable
         Assert.Equal(first.WaveformChangedAt, stored.WaveformChangedAt);
         Assert.Equal(MixProfileAnalyzer.Version + "/3", stored.MixProfileVersion);
         Assert.Equal(200, stored.SourceMtime);
+    }
+
+    [Fact]
+    public void Upsert_AFirstPeakResendsTheRowButNotItsWaveform()
+    {
+        // Rows analysed before peaks were measured are stale; the re-decode that measures them
+        // gives the same waveform, so only the peak may move the row onto the feed.
+        var libraryId = Guid.NewGuid();
+        var feature = MakeFeature(waveform: new byte[] { 5, 6 }, waveformVersion: "waveform-v5.6", sourceMtime: 100,
+                                  mixProfile: new byte[48], mixProfileVersion: MixProfileAnalyzer.Version);
+        feature.TruePeakVersion = null;
+        _store.Upsert(feature, new[] { libraryId });
+        var first = _store.Get(feature.ItemId)!;
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        var cursor = SyncClock.IssueCursor();
+
+        var measured = Copy(feature);
+        measured.TruePeak = -0.3f;
+        measured.TruePeakVersion = TruePeakMeasurement.Version;
+        _store.Upsert(measured, new[] { libraryId });
+
+        var resent = Assert.Single(_store.GetProcessedSince(cursor, until: null, new[] { libraryId }, limit: 100, offset: 0));
+        Assert.Equal(-0.3f, resent.TruePeak);
+        Assert.Equal(first.WaveformChangedAt, resent.WaveformChangedAt);
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+
+        // Measured again to the same peak: nothing to send.
+        var cursor2 = SyncClock.IssueCursor();
+        _store.Upsert(Copy(measured), new[] { libraryId });
+        Assert.Empty(_store.GetProcessedSince(cursor2, until: null, new[] { libraryId }, limit: 100, offset: 0));
+    }
+
+    /// <summary>
+    /// A silent track's first measurement: its peak stays null, so only the version changes. It
+    /// wasn't re-sent, and a client never learnt the track was measured silence rather than
+    /// unmeasured, which kept its whole album's peak unknown.
+    /// </summary>
+    [Fact]
+    public void Upsert_ASilentTracksFirstMeasurementResendsTheRow()
+    {
+        var libraryId = Guid.NewGuid();
+        var feature = MakeFeature(waveform: new byte[] { 5, 6 }, waveformVersion: "waveform-v5.6", sourceMtime: 100,
+                                  mixProfile: null, mixProfileVersion: MixProfileAnalyzer.Version);
+        feature.TruePeak = null;
+        feature.TruePeakVersion = null;
+        _store.Upsert(feature, new[] { libraryId });
+        var cursor = SyncClock.IssueCursor();
+
+        var measured = Copy(feature);
+        measured.TruePeakVersion = TruePeakMeasurement.Version;
+        _store.Upsert(measured, new[] { libraryId });
+
+        var resent = Assert.Single(_store.GetProcessedSince(cursor, until: null, new[] { libraryId }, limit: 100, offset: 0));
+        Assert.Null(resent.TruePeak);
+        Assert.Equal(TruePeakMeasurement.Version, Api.WaveformController.ToDto(resent, null).TruePeakVersion);
+    }
+
+    /// <summary>
+    /// A decode whose log carried no true-peak summary. Stored as measured, its null peak would
+    /// read as silence on the client, which turns a silent track up to the boost limit with no
+    /// clip guard. The row is fresh (not decoded again every run) and goes out with no version.
+    /// </summary>
+    [Fact]
+    public void Upsert_AnUnreportedPeakIsFreshButSentAsNotMeasured()
+    {
+        var libraryId = Guid.NewGuid();
+        var feature = MakeFeature(waveform: new byte[] { 5, 6 }, waveformVersion: "waveform-v5.6", sourceMtime: 100,
+                                  mixProfile: new byte[48], mixProfileVersion: MixProfileAnalyzer.Version);
+        feature.TruePeak = null;
+        feature.TruePeakVersion = TruePeakMeasurement.StoredVersion(TruePeakReading.NotReported);
+        _store.Upsert(feature, new[] { libraryId });
+
+        Assert.True(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
+        Assert.False(_store.HasFreshWaveform(feature.ItemId, "waveform-v5.6", MixProfileAnalyzer.Version, "truepeak-v2", 100, -1),
+                     "a new measurement decodes it again");
+        var dto = Api.WaveformController.ToDto(_store.Get(feature.ItemId)!, null);
+        Assert.Null(dto.TruePeak);
+        Assert.Null(dto.TruePeakVersion);
+        Assert.Null(TruePeakMeasurement.WireVersion(TruePeakMeasurement.UnreportedVersion("truepeak-v0")));
+
+        Assert.Equal(TruePeakMeasurement.Version, TruePeakMeasurement.StoredVersion(TruePeakReading.Silent));
+        Assert.Equal(TruePeakMeasurement.Version, TruePeakMeasurement.StoredVersion(new TruePeakReading(true, -1.1f)));
     }
 
     [Fact]
@@ -353,7 +435,7 @@ public sealed class TrackFeatureStoreTests : IDisposable
                 Assert.Equal(new byte[] { 0x4C, 0x54, 0x06, 0x00 }, row.Waveform);
                 Assert.Null(row.MixProfile);
                 Assert.Null(row.MixProfileVersion);
-                Assert.False(store.HasFreshWaveform(itemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
+                Assert.False(store.HasFreshWaveform(itemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
             }
 
             using (var store = new TrackFeatureStore(dir, NullLogger.Instance))
@@ -366,10 +448,11 @@ public sealed class TrackFeatureStoreTests : IDisposable
                         WaveformVersion = "waveform-v5.6",
                         MixProfile = new byte[48],
                         MixProfileVersion = MixProfileAnalyzer.Version,
-                        SourceMtime = 100
+                        SourceMtime = 100,
+                        TruePeakVersion = TruePeakMeasurement.Version
                     },
                     Array.Empty<Guid>());
-                Assert.True(store.HasFreshWaveform(itemId, "waveform-v5.6", MixProfileAnalyzer.Version, 100, -1));
+                Assert.True(store.HasFreshWaveform(itemId, "waveform-v5.6", MixProfileAnalyzer.Version, TruePeakMeasurement.Version, 100, -1));
             }
         }
         finally
@@ -597,7 +680,9 @@ public sealed class TrackFeatureStoreTests : IDisposable
         MixProfile = f.MixProfile,
         MixProfileVersion = f.MixProfileVersion,
         SourceMtime = f.SourceMtime,
-        SourceSize = f.SourceSize
+        SourceSize = f.SourceSize,
+        TruePeak = f.TruePeak,
+        TruePeakVersion = f.TruePeakVersion
     };
 
     private static TrackFeature MakeFeature(
@@ -615,7 +700,8 @@ public sealed class TrackFeatureStoreTests : IDisposable
             MixProfile = mixProfile,
             MixProfileVersion = mixProfileVersion,
             SourceMtime = sourceMtime == 0 ? DateTimeOffset.UtcNow.UtcTicks : sourceMtime,
-            ProcessedAt = DateTimeOffset.UtcNow
+            ProcessedAt = DateTimeOffset.UtcNow,
+            TruePeakVersion = TruePeakMeasurement.Version
         };
     }
 }

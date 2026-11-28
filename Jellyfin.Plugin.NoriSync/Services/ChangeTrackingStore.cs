@@ -20,6 +20,10 @@ public class ChangeTrackingStore : IDisposable
     // empty library's empty table.
     private const string ArtistResolutionSavedKey = "ArtistResolutionSaved";
 
+    // Set by the first gain reconciliation, so "nothing compared yet" (send every gain: the
+    // backfill) is told apart from "no item has a gain".
+    private const string GainsReconciledKey = "GainsReconciled";
+
     private readonly SqliteConnection _connection;
     private readonly ILogger _logger;
     private readonly object _connectionLock = new();
@@ -90,38 +94,137 @@ public class ChangeTrackingStore : IDisposable
             SyncClock.Stamp(stamp =>
             {
                 using var tx = _connection.BeginTransaction();
-                using var cmd = _connection.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = @"
-                    INSERT INTO Changes (ItemId, ItemName, ItemType, ChangeType, Timestamp, AlbumName, ArtistNames)
-                    VALUES ($itemId, $itemName, $itemType, $changeType, $timestamp, $albumName, $artistNames)";
+                InsertChanges(tx, records, stamp);
+                tx.Commit();
+            });
+        }
+    }
 
-                var pItemId = AddParameter(cmd, "$itemId");
-                var pItemName = AddParameter(cmd, "$itemName");
-                var pItemType = AddParameter(cmd, "$itemType");
-                var pChangeType = AddParameter(cmd, "$changeType");
-                var pTimestamp = AddParameter(cmd, "$timestamp");
-                var pAlbumName = AddParameter(cmd, "$albumName");
-                var pArtistNames = AddParameter(cmd, "$artistNames");
-                pTimestamp.Value = stamp.ToUnixTimeMilliseconds();
+    /// <summary>
+    /// Whether <see cref="RecordGainReconciliation"/> has ever committed. Until then the gain
+    /// snapshot is empty because nothing was compared yet, not because no item has a gain.
+    /// </summary>
+    /// <returns>True after the first reconciliation.</returns>
+    public bool HasReconciledGains() => GetMetadata(GainsReconciledKey) != null;
 
-                foreach (var record in records)
+    /// <summary>
+    /// The gain last sent for each item of <paramref name="itemType"/> that had one (dB).
+    /// </summary>
+    /// <param name="itemType">Track or album.</param>
+    /// <returns>Item id to gain.</returns>
+    public Dictionary<Guid, float> GetKnownGains(TrackedItemType itemType)
+    {
+        var result = new Dictionary<Guid, float>();
+        lock (_connectionLock)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT ItemId, Gain FROM KnownGains WHERE ItemType = $itemType";
+            cmd.Parameters.AddWithValue("$itemType", itemType.ToString());
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                result[Guid.Parse(reader.GetString(0))] = (float)reader.GetDouble(1);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Records the change records a gain reconciliation found and replaces the gain snapshot of
+    /// each type in <paramref name="snapshots"/>, in one transaction: a snapshot saying an item
+    /// was sent while its change record was lost would keep its gain from clients for good.
+    /// </summary>
+    /// <param name="records">The items whose gain moved.</param>
+    /// <param name="snapshots">Per type, every item that now has a gain.</param>
+    public void RecordGainReconciliation(
+        IReadOnlyCollection<ChangeRecord> records,
+        IReadOnlyDictionary<TrackedItemType, IReadOnlyList<(Guid ItemId, float Gain)>> snapshots)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+        ArgumentNullException.ThrowIfNull(snapshots);
+
+        lock (_connectionLock)
+        {
+            SyncClock.Stamp(stamp =>
+            {
+                using var tx = _connection.BeginTransaction();
+                if (records.Count > 0)
                 {
-                    record.Timestamp = stamp;
-                    pItemId.Value = record.ItemId.ToString();
-                    pItemName.Value = record.ItemName;
-                    pItemType.Value = record.ItemType.ToString();
-                    pChangeType.Value = record.ChangeType.ToString();
-                    pAlbumName.Value = (object?)record.AlbumName ?? DBNull.Value;
-                    pArtistNames.Value = record.ArtistNames != null
-                        ? JsonSerializer.Serialize(record.ArtistNames, _jsonOptions)
-                        : DBNull.Value;
+                    InsertChanges(tx, records, stamp);
+                }
 
-                    cmd.ExecuteNonQuery();
+                foreach (var (itemType, rows) in snapshots)
+                {
+                    using (var del = _connection.CreateCommand())
+                    {
+                        del.Transaction = tx;
+                        del.CommandText = "DELETE FROM KnownGains WHERE ItemType = $itemType";
+                        del.Parameters.AddWithValue("$itemType", itemType.ToString());
+                        del.ExecuteNonQuery();
+                    }
+
+                    using var ins = _connection.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText = "INSERT INTO KnownGains (ItemId, ItemType, Gain) VALUES ($itemId, $itemType, $gain)";
+                    var pItemId = AddParameter(ins, "$itemId");
+                    var pItemType = AddParameter(ins, "$itemType");
+                    pItemType.Value = itemType.ToString();
+                    var pGain = AddParameter(ins, "$gain");
+                    foreach (var row in rows)
+                    {
+                        pItemId.Value = row.ItemId.ToString();
+                        pGain.Value = (double)row.Gain;
+                        ins.ExecuteNonQuery();
+                    }
+                }
+
+                using (var mark = _connection.CreateCommand())
+                {
+                    mark.Transaction = tx;
+                    mark.CommandText = @"
+                        INSERT INTO Metadata (Key, Value) VALUES ($key, $value)
+                        ON CONFLICT(Key) DO UPDATE SET Value = excluded.Value;";
+                    mark.Parameters.AddWithValue("$key", GainsReconciledKey);
+                    mark.Parameters.AddWithValue("$value", stamp.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    mark.ExecuteNonQuery();
                 }
 
                 tx.Commit();
             });
+        }
+    }
+
+    private void InsertChanges(SqliteTransaction tx, IReadOnlyCollection<ChangeRecord> records, DateTimeOffset stamp)
+    {
+        using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            INSERT INTO Changes (ItemId, ItemName, ItemType, ChangeType, Timestamp, AlbumName, ArtistNames)
+            VALUES ($itemId, $itemName, $itemType, $changeType, $timestamp, $albumName, $artistNames)";
+
+        var pItemId = AddParameter(cmd, "$itemId");
+        var pItemName = AddParameter(cmd, "$itemName");
+        var pItemType = AddParameter(cmd, "$itemType");
+        var pChangeType = AddParameter(cmd, "$changeType");
+        var pTimestamp = AddParameter(cmd, "$timestamp");
+        var pAlbumName = AddParameter(cmd, "$albumName");
+        var pArtistNames = AddParameter(cmd, "$artistNames");
+        pTimestamp.Value = stamp.ToUnixTimeMilliseconds();
+
+        foreach (var record in records)
+        {
+            record.Timestamp = stamp;
+            pItemId.Value = record.ItemId.ToString();
+            pItemName.Value = record.ItemName;
+            pItemType.Value = record.ItemType.ToString();
+            pChangeType.Value = record.ChangeType.ToString();
+            pAlbumName.Value = (object?)record.AlbumName ?? DBNull.Value;
+            pArtistNames.Value = record.ArtistNames != null
+                ? JsonSerializer.Serialize(record.ArtistNames, _jsonOptions)
+                : DBNull.Value;
+
+            cmd.ExecuteNonQuery();
         }
     }
 
@@ -185,6 +288,64 @@ public class ChangeTrackingStore : IDisposable
             TotalCount = records.Count,
             LatestTimestamp = records.Count > 0 ? records[^1].Timestamp : null
         };
+    }
+
+    /// <summary>
+    /// The distinct items (and kinds of change) recorded in a window, with no names or artist
+    /// lists. A library rescan records every item, often more than once; this is what
+    /// <c>/changes</c> resolves, so it must not cost a row (and a JSON parse) per record.
+    /// </summary>
+    /// <param name="since">Exclusive lower bound, as in <see cref="GetChanges"/>.</param>
+    /// <param name="until">Inclusive upper bound, as in <see cref="GetChanges"/>.</param>
+    /// <param name="itemTypes">Restrict results to these item types.</param>
+    /// <returns>One entry per (item, type, change type), in no particular order.</returns>
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Query is composed from constant fragments; the only dynamic part is parameter placeholder names generated from the itemTypes array length, never user input.")]
+    public IReadOnlyList<ChangedItem> GetChangedItems(DateTimeOffset? since, DateTimeOffset? until, TrackedItemType[]? itemTypes)
+    {
+        var clauses = new List<string>();
+        using var cmd = _connection.CreateCommand();
+
+        if (since.HasValue)
+        {
+            clauses.Add("Timestamp > $since");
+            cmd.Parameters.AddWithValue("$since", since.Value.ToUnixTimeMilliseconds());
+        }
+
+        if (until.HasValue)
+        {
+            clauses.Add("Timestamp <= $until");
+            cmd.Parameters.AddWithValue("$until", until.Value.ToUnixTimeMilliseconds());
+        }
+
+        if (itemTypes != null && itemTypes.Length > 0)
+        {
+            var placeholders = new string[itemTypes.Length];
+            for (var i = 0; i < itemTypes.Length; i++)
+            {
+                placeholders[i] = $"$type{i}";
+                cmd.Parameters.AddWithValue(placeholders[i], itemTypes[i].ToString());
+            }
+
+            clauses.Add($"ItemType IN ({string.Join(",", placeholders)})");
+        }
+
+        cmd.CommandText = "SELECT DISTINCT ItemId, ItemType, ChangeType FROM Changes"
+            + (clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : string.Empty);
+
+        var items = new List<ChangedItem>();
+        lock (_connectionLock)
+        {
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                items.Add(new ChangedItem(
+                    Guid.Parse(reader.GetString(0)),
+                    Enum.Parse<TrackedItemType>(reader.GetString(1)),
+                    Enum.Parse<ChangeType>(reader.GetString(2))));
+            }
+        }
+
+        return items;
     }
 
     /// <summary>
@@ -347,6 +508,13 @@ public class ChangeTrackingStore : IDisposable
             );
 
             CREATE INDEX IF NOT EXISTS IX_KnownItems_ItemType ON KnownItems(ItemType);
+
+            CREATE TABLE IF NOT EXISTS KnownGains (
+                ItemId TEXT NOT NULL,
+                ItemType TEXT NOT NULL,
+                Gain REAL NOT NULL,
+                PRIMARY KEY (ItemId, ItemType)
+            );
 
             CREATE TABLE IF NOT EXISTS ArtistResolution (
                 IsCleanName INTEGER NOT NULL,
