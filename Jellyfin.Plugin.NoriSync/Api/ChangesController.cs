@@ -41,6 +41,13 @@ public class ChangesController : ControllerBase
     private const string LoudnessFeature = "loudness";
 
     /// <summary>
+    /// What <c>GET /info</c> lists in <c>Features</c> while <c>GET /loudness</c> exists, and every
+    /// page reads its albums from the database: a client catches up its gains and peaks once from
+    /// it (a build that read past them, or one that stored v1.0.0.89's album gains as none).
+    /// </summary>
+    internal const string LoudnessSnapshotFeature = "loudnessSnapshot";
+
+    /// <summary>
     /// Manifest GUID of the third-party AudioMuse AI Jellyfin plugin (NeptuneHub/audiomuse-ai-plugin).
     /// </summary>
     private static readonly Guid AudioMusePluginId = new("e3831be1-c025-4ebc-bc79-121ad0dfc4e1");
@@ -154,8 +161,7 @@ public class ChangesController : ControllerBase
         startIndex = Math.Max(startIndex, 0);
 
         // Gone since the window was resolved: the page is one short, as on /albums.
-        var pageAlbums = window.AlbumIds.Skip(startIndex).Take(limit)
-            .Select(id => libraryManager.GetItemById(id)).OfType<MusicAlbum>().ToList();
+        var pageAlbums = ChangeWindow.LoadAlbums(libraryManager, window.AlbumIds.Skip(startIndex).Take(limit));
         var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager);
 
         var albums = new List<SyncAlbumDto>();
@@ -271,7 +277,7 @@ public class ChangesController : ControllerBase
             AudioMuseEnabled = audioMuse?.IsEnabledAndSupported ?? false,
             AudioMuseVersion = audioMuse?.Version.ToString(),
             // What this build's API offers, so a client needn't infer it from the version.
-            Features = new[] { PlaybackSyncController.Feature, LoudnessFeature }
+            Features = new[] { PlaybackSyncController.Feature, LoudnessFeature, LoudnessSnapshotFeature }
         });
     }
 
@@ -402,12 +408,11 @@ public class ChangesController : ControllerBase
         var scopedAlbumIds = GetScopedAlbumIds(user, librarySet, libraryManager);
         var totalCount = scopedAlbumIds.Count;
 
-        // Only the id list is memoised; every page resolves its albums fresh, so metadata
-        // edits are never served stale. An album deleted inside the memo window resolves to
-        // null and is skipped — the page is one short until the memo expires, which is
+        // Only the id list is memoised; every page reads its albums fresh (`LoadAlbums`), so
+        // metadata edits are never served stale. An album deleted inside the memo window isn't
+        // found and is skipped — the page is one short until the memo expires, which is
         // self-correcting and far cheaper than invalidating on every library event.
-        var pageAlbums = scopedAlbumIds.Skip(startIndex).Take(limit)
-            .Select(id => libraryManager.GetItemById(id)).OfType<MusicAlbum>().ToList();
+        var pageAlbums = ChangeWindow.LoadAlbums(libraryManager, scopedAlbumIds.Skip(startIndex).Take(limit));
         var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager);
 
         var albums = new List<SyncAlbumDto>();
@@ -446,6 +451,100 @@ public class ChangesController : ControllerBase
         }
 
         return Ok(response);
+    }
+
+    /// <summary>
+    /// Gets every album's gain and its tracks' gains and true peaks, a page at a time, in
+    /// <c>/albums</c>' order: what a client that read past them once catches up from.
+    /// </summary>
+    /// <param name="startIndex">The index of the first album to return (default 0).</param>
+    /// <param name="limit">Maximum number of albums to return (default 200, max 500).</param>
+    /// <param name="libraryIds">Library ids, as <c>/albums</c> takes them. Required.</param>
+    /// <returns>A page of albums with their loudness.</returns>
+    [HttpGet("loudness")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult<LoudnessSnapshotResponse> GetLoudness(
+        [FromQuery] int startIndex = 0,
+        [FromQuery] int limit = 200,
+        [FromQuery] Guid[]? libraryIds = null)
+    {
+        var librarySet = NormalizeLibraryIds(libraryIds);
+        if (librarySet == null)
+        {
+            return MissingLibraryIds("/loudness");
+        }
+
+        var libraryManager = HttpContext.RequestServices.GetRequiredService<ILibraryManager>();
+        limit = Math.Clamp(limit, 1, 500);
+        startIndex = Math.Max(startIndex, 0);
+
+        var user = GetJellyfinUser();
+        var libraryError = ValidateLibrariesAccess(librarySet, user, libraryManager);
+        if (libraryError != null)
+        {
+            return libraryError;
+        }
+
+        var scopedAlbumIds = GetScopedAlbumIds(user, librarySet, libraryManager);
+        // Columns only: a gain is two columns (`LUFS`, `NormalizationGain`), and this page sends
+        // nothing else of an item, so none of the images, provider ids and user data a sync page
+        // joins.
+        var pageAlbums = ChangeWindow.LoadAlbums(libraryManager, scopedAlbumIds.Skip(startIndex).Take(limit), ItemQueryOptions.ColumnsOnly());
+        var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager, ItemQueryOptions.ColumnsOnly());
+        var trackIds = pageTracks.Values.SelectMany(t => t).Select(t => t.Id).ToList();
+        var peaks = Plugin.Instance?.FeatureStore.GetTruePeaks(trackIds)
+            ?? new Dictionary<Guid, (float? Peak, string? Version)>();
+
+        var response = new LoudnessSnapshotResponse
+        {
+            TotalCount = scopedAlbumIds.Count,
+            StartIndex = startIndex,
+            Albums = pageAlbums.Select(album => BuildLoudnessAlbum(album, pageTracks.GetValueOrDefault(album.Id), peaks)).ToList()
+        };
+
+        if (Request.Headers.Accept.Any(h => h != null && h.Contains("application/x-msgpack", StringComparison.OrdinalIgnoreCase)))
+        {
+            return File(MessagePackSerializer.Serialize(response), "application/x-msgpack");
+        }
+
+        return Ok(response);
+    }
+
+    // The gains as `BuildAlbumDto` / `GetTracks` send them, and the peak as the waveform feed
+    // does (`WaveformController.ToDto`), so the catch-up can't disagree with either feed.
+    internal static LoudnessAlbumDto BuildLoudnessAlbum(
+        MusicAlbum album,
+        IReadOnlyList<BaseItem>? trackItems,
+        IReadOnlyDictionary<Guid, (float? Peak, string? Version)> peaks)
+    {
+        var tracks = new List<LoudnessTrackDto>();
+        var seen = new HashSet<Guid>();
+        foreach (var item in trackItems ?? (IReadOnlyList<BaseItem>)Array.Empty<BaseItem>())
+        {
+            if (item is not Audio audio || !seen.Add(audio.Id))
+            {
+                continue;
+            }
+
+            var peak = peaks.TryGetValue(audio.Id, out var stored) ? stored : default;
+            tracks.Add(new LoudnessTrackDto
+            {
+                Id = audio.Id,
+                NormalizationGain = Services.LoudnessGain.Of(audio),
+                TruePeak = peak.Peak,
+                TruePeakVersion = TruePeakMeasurement.WireVersion(peak.Version)
+            });
+        }
+
+        return new LoudnessAlbumDto
+        {
+            Id = album.Id,
+            NormalizationGain = Services.LoudnessGain.Of(album),
+            Tracks = tracks
+        };
     }
 
     /// <summary>
@@ -1190,7 +1289,8 @@ public class ChangesController : ControllerBase
     /// Recomputing that on every page would make a full sync quadratic — a 5,000-album library
     /// paged at 50 would resolve collection folders 500,000 times over the ~100 requests. The
     /// memo collapses that to once per sync while keeping the payload itself fresh, since only
-    /// ids are cached and each page re-resolves its albums by id.
+    /// ids are cached and each page reads its albums fresh from the database
+    /// (<see cref="ChangeWindow.LoadAlbums"/>).
     /// </remarks>
     /// <param name="user">The requesting user, or null.</param>
     /// <param name="librarySet">The requested library scope.</param>

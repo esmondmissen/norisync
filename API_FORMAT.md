@@ -115,7 +115,11 @@ track's and album's gain with the one it last sent (when the task completes,
 every 30 minutes while it runs, and at startup) and records a `Modified` change
 for each that moved: a track arrives as a partial album, an album with its
 tracks. The first comparison after upgrading counts every gain as moved, so a
-client's existing cursor receives them all once — no full resync.
+client's existing cursor receives them all once — no full resync. A client that
+predates the field reads past them, though, and isn't sent them again once it
+learns the field; and v1.0.0.89 sent every album's gain as `nil` (it read pages'
+albums from Jellyfin's item cache). Such a client catches up once from
+`/loudness` (§3.2a), offered as the `"loudnessSnapshot"` feature.
 
 Status codes: `200`, `400` (`libraryIds` missing), `403` (a requested library is
 not visible to the caller), `404` (a requested id is not a library — most often a
@@ -159,6 +163,26 @@ also de-duplicated by id and re-checked against each album's collection folders,
 so overlapping `libraryIds` and stale ancestor rows (left behind when a library's
 root folder changes) cannot double-count. When that filter drops anything, the
 server logs a warning naming the counts.
+
+### 3.2a `GET /api/norisync/loudness`
+
+Every album in the scope, in `/albums`' order and paging, with only its loudness:
+what a client that read past the gains and peaks catches up from, once, without
+walking the library or the waveform feed again. Offered while `/info` lists
+`"loudnessSnapshot"` (§3.7). JSON, or MessagePack with `Accept: application/x-msgpack`.
+
+| Name | Type | Default | Notes |
+|------|------|---------|-------|
+| `startIndex` | int | `0` | Zero-based album offset. |
+| `limit` | int | `200` | Max 500. |
+| `libraryIds` | Guid (repeatable) | — | **Required**, as `/albums` takes them. |
+
+Response: `{ TotalCount, StartIndex, Albums: [{ Id, NormalizationGain, Tracks: [{ Id,
+NormalizationGain, TruePeak, TruePeakVersion }] }] }` (MessagePack keys in that order,
+from 0). The gains are `/albums`' (`null` = none, which clears a stored one); the peak
+and its version are the waveform feed's (§4.9 keys 8–9), with no version for a track
+with no measurement (not analysed yet, or its decode reported none): keep what's held.
+Status codes as `/albums`.
 
 ### 3.3 `GET /api/norisync/playlists`
 
@@ -281,7 +305,8 @@ JSON-only, **anonymous**. Returns `{ "Id": Guid, "Name": string, "Version": stri
 version negotiation. `Features` names the optional APIs this build offers, so a client checks
 for one instead of comparing build numbers: `"playback"` (§3.20), `"loudness"`
 (`NormalizationGain` on tracks and albums, reconciled as §3.1 describes; `TruePeak`
-on waveform rows, §4.9; `LoudnessScanLibraryIds`, §3.10).
+on waveform rows, §4.9; `LoudnessScanLibraryIds`, §3.10), `"loudnessSnapshot"`
+(`/loudness`, §3.2a, and pages that read their albums from the database).
 Older builds send no `Features`; read its absence as none.
 `LidarrConfigured` is `true` when **album requests** are available on either backend (named
 for Lidarr, the first): Lidarr's URL and key are set, or SoulSync's are with its

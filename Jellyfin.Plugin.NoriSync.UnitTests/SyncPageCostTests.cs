@@ -141,6 +141,22 @@ public class SyncPageCostTests
     }
 
     [Fact]
+    public void APagesTracksCanBeReadAsColumnsOnly()
+    {
+        InternalItemsQuery? seen = null;
+        var manager = Proxy(call =>
+        {
+            seen = (InternalItemsQuery)call.Args![0]!;
+            return new List<BaseItem>();
+        });
+        var columnsOnly = ItemQueryOptions.ColumnsOnly();
+
+        PageTracks.Load(new[] { new MusicAlbum { Id = Guid.NewGuid() } }, user: null, manager, columnsOnly);
+
+        Assert.Same(columnsOnly, seen!.DtoOptions);
+    }
+
+    [Fact]
     public void APageWithNoAlbumsQueriesNothing()
     {
         // An ancestor query with no ancestors would list every track on the server.

@@ -216,6 +216,31 @@ internal sealed class ChangeWindow
             .Values.OfType<MusicArtist>();
 
     /// <summary>
+    /// The albums among <paramref name="albumIds"/> that still exist, in that order, read from the
+    /// database with what a page sends of them (images, provider ids). Never <c>GetItemById</c>
+    /// for a page: it serves Jellyfin's item cache, which keeps every folder, and the Audio
+    /// Normalization task saves an album's LUFS on another instance, so the cached album sent its
+    /// loudness gain as none and the client cleared it (Nori ohm#176).
+    /// </summary>
+    /// <param name="libraryManager">The library manager.</param>
+    /// <param name="albumIds">The page's album ids, in page order.</param>
+    /// <param name="options">What to read of each album; null for <see cref="PageAlbumOptions"/>.</param>
+    /// <returns>The albums found, in page order.</returns>
+    public static List<MusicAlbum> LoadAlbums(ILibraryManager libraryManager, IEnumerable<Guid> albumIds, DtoOptions? options = null)
+    {
+        var ids = albumIds.ToList();
+        var found = LoadItems(libraryManager, ids, options ?? PageAlbumOptions());
+        return ids.Select(id => found.GetValueOrDefault(id)).OfType<MusicAlbum>().ToList();
+    }
+
+    /// <summary>
+    /// What a sync page sends of an album: its images (the cover tag) and provider ids (the
+    /// release-group id) besides its columns. Not user data: no album field reads it.
+    /// </summary>
+    /// <returns>New options.</returns>
+    internal static DtoOptions PageAlbumOptions() => new(true) { EnableUserData = false };
+
+    /// <summary>
     /// The paging order: sort name, then id, so that no two albums compare equal and a page
     /// window is reproducible.
     /// </summary>
@@ -229,8 +254,9 @@ internal sealed class ChangeWindow
     }
 
     /// <summary>
-    /// The library's items among <paramref name="ids"/>, of any type, as <c>GetItemById</c>
-    /// would return them, read <see cref="LookupChunkSize"/> at a time.
+    /// The library's items among <paramref name="ids"/>, of any type, as the database holds them
+    /// (not Jellyfin's item cache, which <c>GetItemById</c> serves and which can be stale: see
+    /// <see cref="LoadAlbums"/>), read <see cref="LookupChunkSize"/> at a time.
     /// </summary>
     private static Dictionary<Guid, BaseItem> LoadItems(ILibraryManager libraryManager, IEnumerable<Guid> ids, DtoOptions options)
     {

@@ -211,6 +211,72 @@ public sealed class LoudnessTests : IDisposable
         Assert.Equal(TruePeakReading.NotReported, FfmpegAudioDecoder.ParseTruePeak(null));
     }
 
+    // MARK: - Catch-up snapshot (`/loudness`)
+
+    [Fact]
+    public void TheSnapshotKeysArePinned()
+    {
+        Assert.Equal(1, KeyOf(typeof(LoudnessAlbumDto), nameof(LoudnessAlbumDto.NormalizationGain)));
+        Assert.Equal(2, KeyOf(typeof(LoudnessAlbumDto), nameof(LoudnessAlbumDto.Tracks)));
+        Assert.Equal(1, KeyOf(typeof(LoudnessTrackDto), nameof(LoudnessTrackDto.NormalizationGain)));
+        Assert.Equal(2, KeyOf(typeof(LoudnessTrackDto), nameof(LoudnessTrackDto.TruePeak)));
+        Assert.Equal(3, KeyOf(typeof(LoudnessTrackDto), nameof(LoudnessTrackDto.TruePeakVersion)));
+    }
+
+    /// <summary>
+    /// The snapshot says what the two feeds say: <c>/albums</c>' gains, and the waveform feed's
+    /// peak with no version where that feed sends none (an unreported decode, a track with no
+    /// row), so a client never reads those as silence.
+    /// </summary>
+    [Fact]
+    public void TheSnapshotCarriesTheFeedsGainsAndPeaks()
+    {
+        var measured = new Audio { Id = Guid.NewGuid(), LUFS = -12f };
+        var silent = new Audio { Id = Guid.NewGuid(), NormalizationGain = -2f };
+        var unreported = new Audio { Id = Guid.NewGuid() };
+        var unanalysed = new Audio { Id = Guid.NewGuid() };
+        var album = new MusicAlbum { Id = Guid.NewGuid(), LUFS = -11f };
+        var peaks = new Dictionary<Guid, (float? Peak, string? Version)>
+        {
+            [measured.Id] = (-0.3f, TruePeakMeasurement.Version),
+            [silent.Id] = (null, TruePeakMeasurement.Version),
+            [unreported.Id] = (null, TruePeakMeasurement.UnreportedVersion(TruePeakMeasurement.Version))
+        };
+
+        var dto = Api.ChangesController.BuildLoudnessAlbum(
+            album, new BaseItem[] { measured, silent, measured, unreported, unanalysed }, peaks);
+
+        Assert.Equal(album.Id, dto.Id);
+        Assert.Equal(-7f, dto.NormalizationGain);
+        Assert.Equal(new[] { measured.Id, silent.Id, unreported.Id, unanalysed.Id }, dto.Tracks.Select(t => t.Id));
+        Assert.Equal((-6f, -0.3f, TruePeakMeasurement.Version), (dto.Tracks[0].NormalizationGain, dto.Tracks[0].TruePeak, dto.Tracks[0].TruePeakVersion));
+        Assert.Equal((-2f, (float?)null, TruePeakMeasurement.Version), (dto.Tracks[1].NormalizationGain, dto.Tracks[1].TruePeak, dto.Tracks[1].TruePeakVersion));
+        Assert.Null(dto.Tracks[2].TruePeakVersion);
+        Assert.Null(dto.Tracks[2].NormalizationGain);
+        Assert.Null(dto.Tracks[3].TruePeakVersion);
+
+        // An album with no measurement says so (`null`), which clears a client's stored gain.
+        Assert.Null(Api.ChangesController.BuildLoudnessAlbum(new MusicAlbum { Id = Guid.NewGuid() }, null, peaks).NormalizationGain);
+    }
+
+    [Fact]
+    public void ThePeaksAreReadForTheAskedTracksInChunks()
+    {
+        using var store = new TrackFeatureStore(_tempDir, NullLogger.Instance);
+        var ids = Enumerable.Range(0, 1_200).Select(_ => Guid.NewGuid()).ToList();
+        for (var i = 0; i < ids.Count; i += 2)
+        {
+            store.Upsert(new TrackFeature { ItemId = ids[i], SourceMtime = 1, TruePeak = -i / 10f, TruePeakVersion = TruePeakMeasurement.Version }, new[] { Guid.NewGuid() });
+        }
+
+        var peaks = store.GetTruePeaks(ids);
+
+        Assert.Equal(600, peaks.Count);
+        Assert.Equal((-100f, TruePeakMeasurement.Version), peaks[ids[1_000]]);
+        Assert.False(peaks.ContainsKey(ids[1]));
+        Assert.Empty(store.GetTruePeaks(Array.Empty<Guid>()));
+    }
+
     private static List<ChangeRecord> AllChanges(ChangeTrackingStore store)
         => store.GetChanges(null, null, null).Changes.ToList();
 

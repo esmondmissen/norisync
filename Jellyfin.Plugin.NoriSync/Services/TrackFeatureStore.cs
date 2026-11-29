@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Jellyfin.Plugin.NoriSync.Models;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
@@ -472,6 +473,50 @@ public class TrackFeatureStore : IDisposable
             var result = cmd.ExecuteScalar();
             return result == null ? 0 : Convert.ToInt64(result, System.Globalization.CultureInfo.InvariantCulture);
         }
+    }
+
+    /// <summary>
+    /// The stored true peak of each of <paramref name="itemIds"/> that has a row, in the stored
+    /// form (<see cref="TruePeakMeasurement.WireVersion"/> maps the version for the wire).
+    /// </summary>
+    /// <param name="itemIds">The tracks to read.</param>
+    /// <returns>Each found track's peak and its stored measurement version.</returns>
+    public Dictionary<Guid, (float? Peak, string? Version)> GetTruePeaks(IReadOnlyCollection<Guid> itemIds)
+    {
+        var peaks = new Dictionary<Guid, (float? Peak, string? Version)>(itemIds.Count);
+        if (itemIds.Count == 0)
+        {
+            return peaks;
+        }
+
+        lock (_connectionLock)
+        {
+            // Below SQLite's bound-parameter limit on any build.
+            foreach (var chunk in itemIds.Distinct().Chunk(500))
+            {
+                using var cmd = _connection.CreateCommand();
+                var names = new List<string>(chunk.Length);
+                for (var i = 0; i < chunk.Length; i++)
+                {
+                    var name = "$id" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    names.Add(name);
+                    cmd.Parameters.AddWithValue(name, chunk[i].ToString());
+                }
+
+#pragma warning disable CA2100 // SQL is concatenated only with self-generated parameter names; values bind as parameters.
+                cmd.CommandText = "SELECT ItemId, TruePeak, TruePeakVersion FROM TrackFeatures WHERE ItemId IN (" + string.Join(", ", names) + ")";
+#pragma warning restore CA2100
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    peaks[Guid.Parse(reader.GetString(0))] = (
+                        reader.IsDBNull(1) ? null : (float)reader.GetDouble(1),
+                        reader.IsDBNull(2) ? null : reader.GetString(2));
+                }
+            }
+        }
+
+        return peaks;
     }
 
     private static (string Clause, IReadOnlyList<string> ParamNames) BuildLibraryFilterClause(IReadOnlyCollection<Guid> libraryIds)

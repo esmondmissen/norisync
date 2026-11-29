@@ -238,47 +238,50 @@ public class ChangeTrackingStore : IDisposable
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Query is composed from constant fragments; the only dynamic part is parameter placeholder names generated from the itemTypes array length, never user input.")]
     public ChangesResponse GetChanges(DateTimeOffset? since, DateTimeOffset? until, TrackedItemType[]? itemTypes)
     {
-        var sql = new StringBuilder("SELECT ItemId, ItemName, ItemType, ChangeType, Timestamp, AlbumName, ArtistNames FROM Changes");
-        var clauses = new List<string>();
-        using var cmd = _connection.CreateCommand();
-
-        if (since.HasValue)
-        {
-            clauses.Add("Timestamp > $since");
-            cmd.Parameters.AddWithValue("$since", since.Value.ToUnixTimeMilliseconds());
-        }
-
-        if (until.HasValue)
-        {
-            clauses.Add("Timestamp <= $until");
-            cmd.Parameters.AddWithValue("$until", until.Value.ToUnixTimeMilliseconds());
-        }
-
-        if (itemTypes != null && itemTypes.Length > 0)
-        {
-            var placeholders = new string[itemTypes.Length];
-            for (var i = 0; i < itemTypes.Length; i++)
-            {
-                var p = $"$type{i}";
-                placeholders[i] = p;
-                cmd.Parameters.AddWithValue(p, itemTypes[i].ToString());
-            }
-
-            clauses.Add($"ItemType IN ({string.Join(",", placeholders)})");
-        }
-
-        if (clauses.Count > 0)
-        {
-            sql.Append(" WHERE ");
-            sql.Append(string.Join(" AND ", clauses));
-        }
-
-        sql.Append(" ORDER BY Timestamp ASC");
-        cmd.CommandText = sql.ToString();
-
+        // The whole read under the lock: CreateCommand binds the connection's open transaction,
+        // so a command made while a writer is mid-transaction runs with that writer's
+        // finished transaction and throws ("not associated with the same connection").
         List<ChangeRecord> records;
         lock (_connectionLock)
         {
+            var sql = new StringBuilder("SELECT ItemId, ItemName, ItemType, ChangeType, Timestamp, AlbumName, ArtistNames FROM Changes");
+            var clauses = new List<string>();
+            using var cmd = _connection.CreateCommand();
+
+            if (since.HasValue)
+            {
+                clauses.Add("Timestamp > $since");
+                cmd.Parameters.AddWithValue("$since", since.Value.ToUnixTimeMilliseconds());
+            }
+
+            if (until.HasValue)
+            {
+                clauses.Add("Timestamp <= $until");
+                cmd.Parameters.AddWithValue("$until", until.Value.ToUnixTimeMilliseconds());
+            }
+
+            if (itemTypes != null && itemTypes.Length > 0)
+            {
+                var placeholders = new string[itemTypes.Length];
+                for (var i = 0; i < itemTypes.Length; i++)
+                {
+                    var p = $"$type{i}";
+                    placeholders[i] = p;
+                    cmd.Parameters.AddWithValue(p, itemTypes[i].ToString());
+                }
+
+                clauses.Add($"ItemType IN ({string.Join(",", placeholders)})");
+            }
+
+            if (clauses.Count > 0)
+            {
+                sql.Append(" WHERE ");
+                sql.Append(string.Join(" AND ", clauses));
+            }
+
+            sql.Append(" ORDER BY Timestamp ASC");
+            cmd.CommandText = sql.ToString();
+
             records = ExecuteQuery(cmd);
         }
 
@@ -302,39 +305,40 @@ public class ChangeTrackingStore : IDisposable
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Query is composed from constant fragments; the only dynamic part is parameter placeholder names generated from the itemTypes array length, never user input.")]
     public IReadOnlyList<ChangedItem> GetChangedItems(DateTimeOffset? since, DateTimeOffset? until, TrackedItemType[]? itemTypes)
     {
-        var clauses = new List<string>();
-        using var cmd = _connection.CreateCommand();
-
-        if (since.HasValue)
-        {
-            clauses.Add("Timestamp > $since");
-            cmd.Parameters.AddWithValue("$since", since.Value.ToUnixTimeMilliseconds());
-        }
-
-        if (until.HasValue)
-        {
-            clauses.Add("Timestamp <= $until");
-            cmd.Parameters.AddWithValue("$until", until.Value.ToUnixTimeMilliseconds());
-        }
-
-        if (itemTypes != null && itemTypes.Length > 0)
-        {
-            var placeholders = new string[itemTypes.Length];
-            for (var i = 0; i < itemTypes.Length; i++)
-            {
-                placeholders[i] = $"$type{i}";
-                cmd.Parameters.AddWithValue(placeholders[i], itemTypes[i].ToString());
-            }
-
-            clauses.Add($"ItemType IN ({string.Join(",", placeholders)})");
-        }
-
-        cmd.CommandText = "SELECT DISTINCT ItemId, ItemType, ChangeType FROM Changes"
-            + (clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : string.Empty);
-
+        // The whole read under the lock, as in GetChanges.
         var items = new List<ChangedItem>();
         lock (_connectionLock)
         {
+            var clauses = new List<string>();
+            using var cmd = _connection.CreateCommand();
+
+            if (since.HasValue)
+            {
+                clauses.Add("Timestamp > $since");
+                cmd.Parameters.AddWithValue("$since", since.Value.ToUnixTimeMilliseconds());
+            }
+
+            if (until.HasValue)
+            {
+                clauses.Add("Timestamp <= $until");
+                cmd.Parameters.AddWithValue("$until", until.Value.ToUnixTimeMilliseconds());
+            }
+
+            if (itemTypes != null && itemTypes.Length > 0)
+            {
+                var placeholders = new string[itemTypes.Length];
+                for (var i = 0; i < itemTypes.Length; i++)
+                {
+                    placeholders[i] = $"$type{i}";
+                    cmd.Parameters.AddWithValue(placeholders[i], itemTypes[i].ToString());
+                }
+
+                clauses.Add($"ItemType IN ({string.Join(",", placeholders)})");
+            }
+
+            cmd.CommandText = "SELECT DISTINCT ItemId, ItemType, ChangeType FROM Changes"
+                + (clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : string.Empty);
+
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {

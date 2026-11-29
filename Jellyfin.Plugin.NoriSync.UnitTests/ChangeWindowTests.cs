@@ -8,6 +8,7 @@ using Jellyfin.Plugin.NoriSync.Services;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Querying;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -211,9 +212,50 @@ public sealed class ChangeWindowTests : IDisposable
         Assert.NotEqual(key, ChangesController.BuildChangeWindowCacheKey(Guid.NewGuid(), new HashSet<Guid> { x, y }, since, until));
     }
 
+    /// <summary>
+    /// A page's albums are read from the database, in page order: <c>GetItemById</c> serves
+    /// Jellyfin's item cache, which keeps every folder, and the Audio Normalization task saves an
+    /// album's LUFS on another instance. The cached album sent its gain as none, and the client
+    /// cleared the album's gain (Nori ohm#176).
+    /// </summary>
+    [Fact]
+    public void APageReadsItsAlbumsFromTheDatabaseNotJellyfinsItemCache()
+    {
+        var library = new FakeLibrary();
+        var measured = library.Album("B");
+        var other = library.Album("A");
+        measured.LUFS = -9f;
+        library.CacheStale(new MusicAlbum { Id = measured.Id, SortName = "B" });
+
+        var albums = ChangeWindow.LoadAlbums(library.Manager, new[] { measured.Id, Guid.NewGuid(), other.Id });
+
+        Assert.Equal(new[] { measured.Id, other.Id }, albums.Select(a => a.Id));
+        Assert.Equal(-9f, albums[0].LUFS);
+        Assert.NotNull(LoudnessGain.Of(albums[0]));
+        Assert.Equal(0, library.GetItemByIdCalls);
+
+        // What BuildAlbumDto sends besides columns: the cover tag and the release-group id.
+        var options = Assert.Single(library.Queries).DtoOptions;
+        Assert.True(options.EnableImages);
+        Assert.True(options.ContainsField(ItemFields.ProviderIds));
+        Assert.False(options.EnableUserData);
+    }
+
+    [Fact]
+    public void AnotherReadOfAPagesAlbumsKeepsItsOptions()
+    {
+        var library = new FakeLibrary();
+        var album = library.Album("A");
+        var columnsOnly = ItemQueryOptions.ColumnsOnly();
+
+        Assert.Equal(new[] { album.Id }, ChangeWindow.LoadAlbums(library.Manager, new[] { album.Id }, columnsOnly).Select(a => a.Id));
+        Assert.Same(columnsOnly, Assert.Single(library.Queries).DtoOptions);
+    }
+
     private sealed class FakeLibrary
     {
         private readonly Dictionary<Guid, BaseItem> _items = new();
+        private readonly Dictionary<Guid, BaseItem> _cached = new();
 
         public FakeLibrary()
         {
@@ -228,12 +270,17 @@ public sealed class ChangeWindowTests : IDisposable
 
         public int GetItemListCalls { get; private set; }
 
+        public List<InternalItemsQuery> Queries { get; } = new();
+
         public MusicAlbum Album(string sortName, Guid? id = null)
             => Add(new MusicAlbum { Id = id ?? Guid.NewGuid(), SortName = sortName });
 
         public Audio Track(MusicAlbum album) => Add(new Audio { Id = Guid.NewGuid(), ParentId = album.Id });
 
         public MusicArtist Artist() => Add(new MusicArtist { Id = Guid.NewGuid() });
+
+        /// <summary>What <c>GetItemById</c> answers for the item from here on: its cached copy.</summary>
+        public void CacheStale(BaseItem item) => _cached[item.Id] = item;
 
         private T Add<T>(T item)
             where T : BaseItem
@@ -248,10 +295,12 @@ public sealed class ChangeWindowTests : IDisposable
             {
                 case "GetItemById":
                     GetItemByIdCalls++;
-                    return _items.GetValueOrDefault((Guid)call.Args![0]!);
+                    var id = (Guid)call.Args![0]!;
+                    return _cached.GetValueOrDefault(id) ?? _items.GetValueOrDefault(id);
                 case "GetItemList" when call.Args!.Length == 1:
                     GetItemListCalls++;
                     var query = (InternalItemsQuery)call.Args[0]!;
+                    Queries.Add(query);
                     Assert.False(query.GroupByPresentationUniqueKey);
                     Assert.True(query.ItemIds.Length <= ChangeWindow.LookupChunkSize);
                     return query.ItemIds.Where(_items.ContainsKey).Select(id => _items[id]).ToList();

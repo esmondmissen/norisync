@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
@@ -22,8 +23,10 @@ internal static class PageTracks
     /// <param name="albums">The page's albums.</param>
     /// <param name="user">The requesting user, or null.</param>
     /// <param name="libraryManager">The library manager.</param>
+    /// <param name="options">What to read of each track; null for the query's defaults (images,
+    /// provider ids, user data), which the sync pages send. <c>/loudness</c> reads columns only.</param>
     /// <returns>Each album's tracks; an album with none is absent.</returns>
-    public static Dictionary<Guid, List<BaseItem>> Load(IReadOnlyList<MusicAlbum> albums, User? user, ILibraryManager libraryManager)
+    public static Dictionary<Guid, List<BaseItem>> Load(IReadOnlyList<MusicAlbum> albums, User? user, ILibraryManager libraryManager, DtoOptions? options = null)
     {
         // An ancestor query with no ancestors is unscoped: every track on the server.
         if (albums.Count == 0)
@@ -31,13 +34,19 @@ internal static class PageTracks
             return new Dictionary<Guid, List<BaseItem>>();
         }
 
-        var items = libraryManager.GetItemList(new InternalItemsQuery
+        var query = new InternalItemsQuery
         {
             User = user,
             AncestorIds = albums.Select(a => a.Id).Distinct().ToArray(),
             IncludeItemTypes = new[] { BaseItemKind.Audio },
             Recursive = true
-        });
+        };
+        if (options != null)
+        {
+            query.DtoOptions = options;
+        }
+
+        var items = libraryManager.GetItemList(query);
 
         return Group(items, albums.Select(a => a.Id), item => item.GetParents().Select(p => p.Id));
     }
