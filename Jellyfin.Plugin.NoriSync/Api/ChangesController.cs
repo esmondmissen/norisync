@@ -162,7 +162,7 @@ public class ChangesController : ControllerBase
 
         // Gone since the window was resolved: the page is one short, as on /albums.
         var pageAlbums = ChangeWindow.LoadAlbums(libraryManager, window.AlbumIds.Skip(startIndex).Take(limit));
-        var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager);
+        var pageTracks = PageTracks.Load(pageAlbums, libraryManager);
 
         var albums = new List<SyncAlbumDto>();
         foreach (var album in pageAlbums)
@@ -249,15 +249,14 @@ public class ChangesController : ControllerBase
         // SoulSync, each folded with whether this caller may request at all.
         var albumBackend = HttpContext.RequestServices.GetRequiredService<Services.AlbumBackends>().Active;
         var songsConfigured = HttpContext.RequestServices.GetRequiredService<Services.SoulSyncClient>().IsConfigured;
-        var mayRequest = true;
-        if ((albumBackend != null || songsConfigured) && (plugin.Configuration?.LidarrRequireAdmin ?? true))
-        {
-            var user = GetJellyfinUser();
-            mayRequest = user?.Permissions
-                .FirstOrDefault(p => p.Kind == PermissionKind.IsAdministrator)?.Value ?? false;
-        }
+        var requestsConfigured = albumBackend != null || songsConfigured;
+        var requestsRequireAdmin = plugin.Configuration?.LidarrRequireAdmin ?? true;
+        var user = requestsConfigured ? GetJellyfinUser() : null;
+        var access = user != null
+            ? UserAccessRules.For(user)
+            : UserAccessRules.Effective(false, null, false, requestsRequireAdmin);
 
-        var lidarrConfigured = albumBackend != null && mayRequest;
+        var lidarrConfigured = albumBackend != null && access.RequestAlbums;
 
         // Detect whether the third-party AudioMuse AI plugin is installed so clients can
         // surface its sonic-analysis features. Match on the plugin's manifest GUID, which is
@@ -272,12 +271,15 @@ public class ChangesController : ControllerBase
             Version = plugin.Version.ToString(),
             LidarrConfigured = lidarrConfigured,
             AlbumRequestsBackend = lidarrConfigured ? albumBackend!.Kind : (Models.RequestBackend?)null,
-            TrackRequestsConfigured = songsConfigured && mayRequest,
+            TrackRequestsConfigured = songsConfigured && access.RequestSongs,
+            // Whether either kind of request is set up at all, for a signed-in caller only: a
+            // user who may no longer request still sees (and can cancel) the requests they made.
+            RequestsAvailable = user != null ? requestsConfigured : (bool?)null,
             AudioMuseInstalled = audioMuse != null,
             AudioMuseEnabled = audioMuse?.IsEnabledAndSupported ?? false,
             AudioMuseVersion = audioMuse?.Version.ToString(),
             // What this build's API offers, so a client needn't infer it from the version.
-            Features = new[] { PlaybackSyncController.Feature, LoudnessFeature, LoudnessSnapshotFeature }
+            Features = new[] { PlaybackSyncController.Feature, LoudnessFeature, LoudnessSnapshotFeature, UserAccessController.Feature, LibraryAddsController.Feature }
         });
     }
 
@@ -307,9 +309,9 @@ public class ChangesController : ControllerBase
     }
 
     /// <summary>
-    /// Gets the calling user's NoriSync-relevant settings, derived from their Jellyfin
-    /// permissions. Currently exposes the download permission; new fields will be added
-    /// over time.
+    /// Gets the calling user's NoriSync-relevant settings: their Jellyfin download permission,
+    /// the libraries Jellyfin measures loudness in, and what an administrator set for them in
+    /// Nori (<see cref="UserAccessRules"/>).
     /// </summary>
     /// <returns>The user's settings.</returns>
     [HttpGet("user/settings")]
@@ -334,10 +336,21 @@ public class ChangesController : ControllerBase
             .Select(library => library.Id)
             .ToArray();
 
+        // Nori hides explicit songs itself (every track still syncs, flagged); the approved ones
+        // are sent only to a user who needs them.
+        var access = UserAccessRules.For(user);
+        var approved = access.AllowExplicit
+            ? (IReadOnlyList<Guid>)Array.Empty<Guid>()
+            : Plugin.Instance?.UserAccessStore.ApprovedTrackIds() ?? Array.Empty<Guid>();
+
         return Ok(new
         {
             AllowDownloads = allowDownloads,
-            LoudnessScanLibraryIds = loudnessScanLibraryIds
+            LoudnessScanLibraryIds = loudnessScanLibraryIds,
+            AllowExplicit = access.AllowExplicit,
+            ApprovedExplicitTrackIds = approved,
+            MayRequestAlbums = access.RequestAlbums,
+            MayRequestSongs = access.RequestSongs
         });
     }
 
@@ -413,7 +426,7 @@ public class ChangesController : ControllerBase
         // found and is skipped — the page is one short until the memo expires, which is
         // self-correcting and far cheaper than invalidating on every library event.
         var pageAlbums = ChangeWindow.LoadAlbums(libraryManager, scopedAlbumIds.Skip(startIndex).Take(limit));
-        var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager);
+        var pageTracks = PageTracks.Load(pageAlbums, libraryManager);
 
         var albums = new List<SyncAlbumDto>();
         foreach (var album in pageAlbums)
@@ -493,7 +506,7 @@ public class ChangesController : ControllerBase
         // nothing else of an item, so none of the images, provider ids and user data a sync page
         // joins.
         var pageAlbums = ChangeWindow.LoadAlbums(libraryManager, scopedAlbumIds.Skip(startIndex).Take(limit), ItemQueryOptions.ColumnsOnly());
-        var pageTracks = PageTracks.Load(pageAlbums, user, libraryManager, ItemQueryOptions.ColumnsOnly());
+        var pageTracks = PageTracks.Load(pageAlbums, libraryManager, ItemQueryOptions.ColumnsOnly());
         var trackIds = pageTracks.Values.SelectMany(t => t).Select(t => t.Id).ToList();
         var peaks = Plugin.Instance?.FeatureStore.GetTruePeaks(trackIds)
             ?? new Dictionary<Guid, (float? Peak, string? Version)>();
@@ -590,6 +603,10 @@ public class ChangesController : ControllerBase
                 return libraryError;
             }
         }
+
+        // Unscoped: every library the user may open. Their songs are listed whatever Jellyfin's
+        // parental tag rules say (Nori hides blocked songs itself), but never a library's they can't.
+        librarySet ??= AccessibleLibraryIds(user, libraryManager);
 
         // Enumerate all playlists and filter by per-user visibility rather than relying on the
         // query's User scope. The User-scoped query does not surface playlists owned by another
@@ -691,6 +708,10 @@ public class ChangesController : ControllerBase
                 return libraryError;
             }
         }
+
+        // Unscoped: every library the user may open. Their songs are listed whatever Jellyfin's
+        // parental tag rules say (Nori hides blocked songs itself), but never a library's they can't.
+        librarySet ??= AccessibleLibraryIds(user, libraryManager);
 
         DateTimeOffset? sinceDate = null;
         if (!string.IsNullOrEmpty(since) && DateTimeOffset.TryParse(since, out var parsed))
@@ -824,7 +845,7 @@ public class ChangesController : ControllerBase
         }
 
         var tracks = playlist.GetLinkedChildren()
-            .Where(c => c is Audio && c.IsVisible(user) && InScope(c))
+            .Where(c => c is Audio && InScope(c))
             .Select((c, index) => new PlaylistTrackEntry
             {
                 TrackId = c.Id,
@@ -1197,6 +1218,28 @@ public class ChangesController : ControllerBase
         return set.Count == 0 ? null : set;
     }
 
+    /// <summary>
+    /// The libraries <paramref name="user"/> may open, by the check <see cref="ValidateLibrariesAccess"/> makes.
+    /// </summary>
+    /// <param name="user">The caller.</param>
+    /// <param name="libraryManager">The library manager.</param>
+    /// <returns>Their collection folder ids.</returns>
+    private static HashSet<Guid> AccessibleLibraryIds(User user, ILibraryManager libraryManager)
+    {
+        var ids = new HashSet<Guid>();
+        foreach (var folder in libraryManager.GetVirtualFolders())
+        {
+            if (Guid.TryParse(folder.ItemId, out var id)
+                && libraryManager.GetItemById(id) is CollectionFolder library
+                && library.IsVisible(user))
+            {
+                ids.Add(id);
+            }
+        }
+
+        return ids;
+    }
+
     private ActionResult? ValidateLibrariesAccess(HashSet<Guid> libraryIds, User? user, ILibraryManager libraryManager)
     {
         foreach (var libraryId in libraryIds)
@@ -1306,9 +1349,10 @@ public class ChangesController : ControllerBase
             return cached;
         }
 
+        // No user on the query: Jellyfin's parental rules are not applied to the sync (see
+        // `PageTracks.Load`), and the libraries were checked against the user on the request.
         var query = new InternalItemsQuery
         {
-            User = user,
             IncludeItemTypes = new[] { BaseItemKind.MusicAlbum },
             Recursive = true,
             OrderBy = new[] { (ItemSortBy.DateCreated, SortOrder.Descending) },
@@ -1370,7 +1414,6 @@ public class ChangesController : ControllerBase
         ChangeWindow Resolve() => ChangeWindow.Resolve(
             store.GetChangedItems(since, until, syncedTypes),
             libraryManager,
-            user,
             album => IsItemInAnyLibrary(album, librarySet, libraryManager));
 
         if (!until.HasValue)

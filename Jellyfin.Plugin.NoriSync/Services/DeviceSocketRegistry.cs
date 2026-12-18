@@ -165,6 +165,34 @@ public sealed class DeviceSocketRegistry : IWebSocketListener
         return sent;
     }
 
+    /// <summary>
+    /// Sends <paramref name="message"/> over every talking Nori socket of the user. A device
+    /// that isn't connected learns the change at its next read.
+    /// </summary>
+    /// <param name="userId">The user.</param>
+    /// <param name="message">The message.</param>
+    /// <param name="now">The server's clock.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>How many sockets it was sent over.</returns>
+    public async Task<int> SendToNoriDevices(Guid userId, GeneralCommandMessage message, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var sent = 0;
+        foreach (var (_, socket) in NoriSockets(userId, now))
+        {
+            try
+            {
+                await socket.SendAsync(message, cancellationToken).ConfigureAwait(false);
+                sent++;
+            }
+            catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
+            {
+                _logger.LogInformation(ex, "Could not send a push over a device socket");
+            }
+        }
+
+        return sent;
+    }
+
     private static bool IsTalking(IWebSocketConnection connection, DateTimeOffset now) =>
         connection.State == WebSocketState.Open
         && now.UtcDateTime - connection.LastActivityDate < SilenceLimit;

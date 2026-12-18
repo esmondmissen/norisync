@@ -44,11 +44,18 @@ internal static class RequestCallers
             .FirstOrDefault(p => p.Kind == PermissionKind.IsAdministrator)?.Value ?? false;
 
     /// <summary>
-    /// Whether the user may make requests: anyone, unless the admin restricted requests to
+    /// Whether the user may request albums (Lidarr, or SoulSync's Lidarr-compatible API): what an
+    /// administrator set for them, else anyone unless the admin restricted requests to
     /// administrators (<see cref="Configuration.PluginConfiguration.LidarrRequireAdmin"/>).
     /// </summary>
     /// <param name="user">The user.</param>
     /// <returns>True when they may.</returns>
-    public static bool MayRequest(User user)
-        => !(Plugin.Instance?.Configuration?.LidarrRequireAdmin ?? true) || IsAdministrator(user);
+    public static bool MayRequestAlbums(User user) => UserAccessRules.For(user).RequestAlbums;
+
+    /// <summary>
+    /// Whether the user may request songs (SoulSync's wishlist), by the same rule as albums.
+    /// </summary>
+    /// <param name="user">The user.</param>
+    /// <returns>True when they may.</returns>
+    public static bool MayRequestSongs(User user) => UserAccessRules.For(user).RequestSongs;
 }

@@ -164,7 +164,7 @@ public class LidarrController : ControllerBase
     /// Changes whether Lidarr follows an artist. Fields left out stay as they are. Monitoring an
     /// artist Lidarr hasn't got adds it following only future releases (its existing albums
     /// unmonitored), with the configured root folder and profiles. The artist's albums keep
-    /// their own monitored flags either way. Gated by <c>LidarrRequireAdmin</c>.
+    /// their own monitored flags either way. Gated by <see cref="RequestCallers.MayRequestAlbums"/>.
     /// </summary>
     /// <param name="mbid">MusicBrainz artist id.</param>
     /// <param name="body">The change.</param>
@@ -177,9 +177,8 @@ public class LidarrController : ControllerBase
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public Task<IActionResult> SetArtistMonitoring(string mbid, [FromBody] ArtistMonitoringRequest body)
     {
-        var config = Plugin.Instance?.Configuration;
         var user = GetJellyfinUser();
-        if (user == null || (config?.LidarrRequireAdmin == true && !IsAdministrator(user)))
+        if (user == null || !RequestCallers.MayRequestAlbums(user))
         {
             return Task.FromResult<IActionResult>(Forbid());
         }
@@ -309,7 +308,7 @@ public class LidarrController : ControllerBase
     /// the configured root folder / quality profile / metadata profile defaults, and POSTs
     /// to Lidarr's <c>/album</c> endpoint. Inserts a tracking row in the requests store on
     /// success so the caller can see the request's progress via <see cref="ListRequests"/>.
-    /// Gated by <c>LidarrRequireAdmin</c>.
+    /// Gated by <see cref="RequestCallers.MayRequestAlbums"/>.
     /// </summary>
     /// <param name="mbid">MusicBrainz release-group id.</param>
     /// <returns>A minimal summary of the submitted request.</returns>
@@ -340,7 +339,7 @@ public class LidarrController : ControllerBase
             return Forbid();
         }
 
-        if (config.LidarrRequireAdmin && !IsAdministrator(user))
+        if (!RequestCallers.MayRequestAlbums(user))
         {
             return Forbid();
         }
@@ -539,7 +538,7 @@ public class LidarrController : ControllerBase
     /// The album must already exist in Lidarr — interactive
     /// search operates on Lidarr's internal album id, which discovery-only albums don't have
     /// yet; callers get a <c>409</c> with <c>Code="album_not_in_lidarr"</c> in that case.
-    /// Gated by <c>LidarrRequireAdmin</c>, since each call loads the indexers and exposes
+    /// Gated by <see cref="RequestCallers.MayRequestAlbums"/>, since each call loads the indexers and exposes
     /// download URLs.
     /// </summary>
     /// <param name="mbid">MusicBrainz release-group id.</param>
@@ -576,7 +575,7 @@ public class LidarrController : ControllerBase
             return Forbid();
         }
 
-        if (config.LidarrRequireAdmin && !IsAdministrator(user))
+        if (!RequestCallers.MayRequestAlbums(user))
         {
             return Forbid();
         }
@@ -640,7 +639,7 @@ public class LidarrController : ControllerBase
     /// flipped to monitored — mirroring the request flow — so Lidarr imports the result and the
     /// album reads as wanted; then a tracking row is upserted so the download surfaces in the
     /// caller's <see cref="ListRequests"/> and <see cref="Queue"/>. Gated by
-    /// <c>LidarrRequireAdmin</c>.
+    /// <see cref="RequestCallers.MayRequestAlbums"/>.
     /// </summary>
     /// <param name="mbid">MusicBrainz release-group id.</param>
     /// <param name="body">The release to grab (<c>guid</c> + <c>indexerId</c> from a candidate).</param>
@@ -680,7 +679,7 @@ public class LidarrController : ControllerBase
             return Forbid();
         }
 
-        if (config.LidarrRequireAdmin && !IsAdministrator(user))
+        if (!RequestCallers.MayRequestAlbums(user))
         {
             return Forbid();
         }
@@ -794,7 +793,7 @@ public class LidarrController : ControllerBase
     /// "Search Again": starts the album's search schedule over (a fresh retry window) and
     /// searches at once if Lidarr has its releases; otherwise the request sync searches as soon
     /// as they load. The album must be in Lidarr (<c>409</c>, <c>album_not_in_lidarr</c>). Tracks
-    /// the album for the caller if they had no request for it. Gated by <c>LidarrRequireAdmin</c>.
+    /// the album for the caller if they had no request for it. Gated by <see cref="RequestCallers.MayRequestAlbums"/>.
     /// </summary>
     /// <param name="mbid">MusicBrainz release-group id.</param>
     /// <returns>The caller's tracking row for the album, search fields included.</returns>
@@ -825,7 +824,7 @@ public class LidarrController : ControllerBase
             return Forbid();
         }
 
-        if (config.LidarrRequireAdmin && !IsAdministrator(user))
+        if (!RequestCallers.MayRequestAlbums(user))
         {
             return Forbid();
         }

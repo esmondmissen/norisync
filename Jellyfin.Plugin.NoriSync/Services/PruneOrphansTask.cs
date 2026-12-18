@@ -144,7 +144,10 @@ public class PruneOrphansTask : IScheduledTask
     {
         var listenUsers = plugin.ListenStore.GetAllUserIds();
         var playbackUsers = plugin.PlaybackStore.GetAllUserIds();
-        var deleted = DeletedUsers(listenUsers.Concat(playbackUsers), _userManager.GetUserById);
+        var accessUsers = plugin.UserAccessStore.GetAll().Select(record => record.UserId).ToList();
+        var addUsers = plugin.LibraryAddStore.GetAllUserIds();
+        var deleted = DeletedUsers(
+            listenUsers.Concat(playbackUsers).Concat(accessUsers).Concat(addUsers), _userManager.GetUserById);
         if (deleted.Count == 0)
         {
             return;
@@ -162,6 +165,20 @@ public class PruneOrphansTask : IScheduledTask
             cancellationToken.ThrowIfCancellationRequested();
             plugin.PlaybackStore.DeleteUser(userId);
             _logger.LogInformation("Pruned the playback devices of deleted user {UserId}", userId);
+        }
+
+        foreach (var userId in accessUsers.Where(deleted.Contains))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            plugin.UserAccessStore.Delete(userId);
+            _logger.LogInformation("Pruned the access settings of deleted user {UserId}", userId);
+        }
+
+        foreach (var userId in addUsers.Where(deleted.Contains))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var removed = plugin.LibraryAddStore.DeleteUser(userId);
+            _logger.LogInformation("Pruned {Count} library add(s) of deleted user {UserId}", removed, userId);
         }
     }
 

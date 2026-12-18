@@ -35,11 +35,17 @@ public class ListenHistoryController : ControllerBase
     private const int MaxContextTypeLength = 32;
     private const int MaxContextIdLength = 128;
 
+    // A heard time above this is no measurement; it is stored as none rather than refusing
+    // the upload (one bad value would fail the device's whole batch on every retry).
+    private const double MaxListenedSeconds = 24 * 3600;
+
     // A listen stamped further ahead than this is a broken clock, not a listen.
     private static readonly TimeSpan _maxClockLead = TimeSpan.FromHours(24);
 
     /// <summary>
-    /// Stores listens made on the calling device. Uploading a listen again changes nothing.
+    /// Stores listens (and skips) made on the calling device. Uploading a listen again changes
+    /// nothing but a larger heard time (<see cref="ListenDto.ListenedSeconds"/>), or a skip
+    /// uploaded again as a listen, which the other devices then read again.
     /// </summary>
     /// <param name="body">The listens.</param>
     /// <returns>The store's epoch and how many listens were new.</returns>
@@ -88,13 +94,21 @@ public class ListenHistoryController : ControllerBase
     /// </summary>
     /// <param name="since">The <c>NextSince</c> of the previous page; 0 to read from the start.</param>
     /// <param name="limit">The most listens to return.</param>
+    /// <param name="includeOwn">The calling device's own listens too: a device that signed out
+    /// keeps its device id and holds none of them.</param>
+    /// <param name="skips">Skips too (<see cref="ListenDto.Skipped"/>). Off for an older client,
+    /// which would store a skip as a listen.</param>
     /// <returns>A page of listens, oldest sequence first.</returns>
     [HttpGet]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public ActionResult<ListensResponse> GetListens([FromQuery] long since = 0, [FromQuery] int limit = MaxPageSize)
+    public ActionResult<ListensResponse> GetListens(
+        [FromQuery] long since = 0,
+        [FromQuery] int limit = MaxPageSize,
+        [FromQuery] bool includeOwn = false,
+        [FromQuery] bool skips = false)
     {
         var store = Plugin.Instance?.ListenStore;
         if (store == null)
@@ -107,7 +121,8 @@ public class ListenHistoryController : ControllerBase
             return error!;
         }
 
-        var page = store.GetSince(userId, deviceId, Math.Max(0, since), Math.Clamp(limit, 1, MaxPageSize));
+        var page = store.GetSince(
+            userId, includeOwn ? null : deviceId, Math.Max(0, since), Math.Clamp(limit, 1, MaxPageSize), skips);
 
         var listens = new List<ListenDto>(page.Listens.Count);
         foreach (var record in page.Listens)
@@ -119,7 +134,9 @@ public class ListenHistoryController : ControllerBase
                 PlayedAt = record.PlayedAt,
                 ContextType = record.ContextType,
                 ContextId = record.ContextId,
-                DeviceId = record.DeviceId
+                DeviceId = record.DeviceId,
+                ListenedSeconds = record.ListenedSeconds,
+                Skipped = record.Skipped ? true : null
             });
         }
 
@@ -159,7 +176,11 @@ public class ListenHistoryController : ControllerBase
             listen.PlayedAt,
             deviceId,
             listen.ContextType,
-            string.IsNullOrWhiteSpace(listen.ContextId) ? null : listen.ContextId);
+            string.IsNullOrWhiteSpace(listen.ContextId) ? null : listen.ContextId,
+            listen.ListenedSeconds is double heard && double.IsFinite(heard) && heard >= 0 && heard <= MaxListenedSeconds
+                ? heard
+                : null,
+            listen.Skipped == true);
         return true;
     }
 

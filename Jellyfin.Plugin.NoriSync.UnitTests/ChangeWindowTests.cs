@@ -54,7 +54,7 @@ public sealed class ChangeWindowTests : IDisposable
             }
         }
 
-        var window = ChangeWindow.Resolve(changes, library.Manager, user: null, _ => true);
+        var window = ChangeWindow.Resolve(changes, library.Manager, _ => true);
 
         Assert.Equal(300, window.AlbumIds.Count);
         Assert.Equal(300, window.FullAlbumIds.Count);
@@ -75,7 +75,6 @@ public sealed class ChangeWindowTests : IDisposable
         var window = ChangeWindow.Resolve(
             new[] { new ChangedItem(changed.Id, TrackedItemType.Track, ChangeType.Modified) },
             library.Manager,
-            user: null,
             _ => true);
 
         Assert.Equal(new[] { album.Id }, window.AlbumIds);
@@ -105,7 +104,6 @@ public sealed class ChangeWindowTests : IDisposable
                 new ChangedItem(goneArtist, TrackedItemType.Artist, ChangeType.Deleted),
             },
             library.Manager,
-            user: null,
             _ => true);
 
         Assert.Equal(new[] { goneAlbum }, window.DeletedAlbumIds);
@@ -128,7 +126,6 @@ public sealed class ChangeWindowTests : IDisposable
                 new ChangedItem(Guid.NewGuid(), TrackedItemType.Artist, ChangeType.Modified),
             },
             library.Manager,
-            user: null,
             _ => true);
 
         Assert.Equal(new[] { artist.Id }, window.ChangedArtistIds);
@@ -149,7 +146,6 @@ public sealed class ChangeWindowTests : IDisposable
                 new ChangedItem(track.Id, TrackedItemType.Track, ChangeType.Modified),
             },
             library.Manager,
-            user: null,
             album => album.Id == inScope.Id);
 
         Assert.Equal(new[] { inScope.Id }, window.AlbumIds);
@@ -167,7 +163,6 @@ public sealed class ChangeWindowTests : IDisposable
         var window = ChangeWindow.Resolve(
             new[] { b, a1, a0 }.Select(x => new ChangedItem(x.Id, TrackedItemType.Album, ChangeType.Modified)).ToList(),
             library.Manager,
-            user: null,
             _ => true);
 
         Assert.Equal(new[] { a0.Id, a1.Id, b.Id }, window.AlbumIds);

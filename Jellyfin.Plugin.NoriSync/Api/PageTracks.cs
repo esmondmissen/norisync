@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Jellyfin.Data.Enums;
-using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
@@ -16,17 +15,22 @@ namespace Jellyfin.Plugin.NoriSync.Api;
 internal static class PageTracks
 {
     /// <summary>
-    /// Every track under each album, as the per-album query (a recursive query by album, which
-    /// Jellyfin runs as an ancestor query, filtered by what the user can see) returned it, in
-    /// the order the query returns them.
+    /// Every track under each album (a recursive query by album, which Jellyfin runs as an
+    /// ancestor query), in the order the query returns them.
     /// </summary>
+    /// <remarks>
+    /// The query carries no user on purpose. Given one, Jellyfin 10.11's <c>GetItemList</c> drops
+    /// every track the user's parental rules hide (<c>IsVisible</c>), which would withhold a
+    /// track tagged <c>Explicit</c> from a user whose policy blocks that tag even after an admin
+    /// approved it for them. Every track syncs and Nori enforces explicit songs itself
+    /// (<see cref="UserAccessRules"/>); which libraries a user may see is checked on the request.
+    /// </remarks>
     /// <param name="albums">The page's albums.</param>
-    /// <param name="user">The requesting user, or null.</param>
     /// <param name="libraryManager">The library manager.</param>
     /// <param name="options">What to read of each track; null for the query's defaults (images,
     /// provider ids, user data), which the sync pages send. <c>/loudness</c> reads columns only.</param>
     /// <returns>Each album's tracks; an album with none is absent.</returns>
-    public static Dictionary<Guid, List<BaseItem>> Load(IReadOnlyList<MusicAlbum> albums, User? user, ILibraryManager libraryManager, DtoOptions? options = null)
+    public static Dictionary<Guid, List<BaseItem>> Load(IReadOnlyList<MusicAlbum> albums, ILibraryManager libraryManager, DtoOptions? options = null)
     {
         // An ancestor query with no ancestors is unscoped: every track on the server.
         if (albums.Count == 0)
@@ -36,7 +40,6 @@ internal static class PageTracks
 
         var query = new InternalItemsQuery
         {
-            User = user,
             AncestorIds = albums.Select(a => a.Id).Distinct().ToArray(),
             IncludeItemTypes = new[] { BaseItemKind.Audio },
             Recursive = true

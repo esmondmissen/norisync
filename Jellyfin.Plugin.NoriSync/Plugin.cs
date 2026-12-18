@@ -66,6 +66,8 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
         // playbackstate.db held playback sync's first design, which never left development.
         DeleteRetiredDatabase(dataPath, "playbackstate.db", loggerFactory.CreateLogger<Plugin>());
         PlaybackStore = new PlaybackStore(dataPath, loggerFactory.CreateLogger<PlaybackStore>());
+        UserAccessStore = new UserAccessStore(dataPath, loggerFactory.CreateLogger<UserAccessStore>());
+        LibraryAddStore = new LibraryAddStore(dataPath, loggerFactory.CreateLogger<LibraryAddStore>());
     }
 
     /// <inheritdoc />
@@ -141,6 +143,17 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
     /// </summary>
     public PlaybackStore PlaybackStore { get; }
 
+    /// <summary>
+    /// Gets the store of what administrators set for other users (explicit songs, requests) and
+    /// the explicit songs approved for everyone.
+    /// </summary>
+    public UserAccessStore UserAccessStore { get; }
+
+    /// <summary>
+    /// Gets the store of what each user added to their Nori library, shared by all of their devices.
+    /// </summary>
+    public LibraryAddStore LibraryAddStore { get; }
+
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages()
     {
@@ -191,6 +204,8 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
             CoverDesignStore.Dispose();
             ListenStore.Dispose();
             PlaybackStore.Dispose();
+            UserAccessStore.Dispose();
+            LibraryAddStore.Dispose();
         }
 
         _disposed = true;

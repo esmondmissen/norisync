@@ -54,7 +54,11 @@ public sealed class ListenHistoryStore : IDisposable
 
     /// <summary>
     /// Stores listens for a user. A listen whose id the user already has is left as it is, so a
-    /// retried upload changes nothing.
+    /// retried upload changes nothing — except, from the device that made it, a larger
+    /// <see cref="ListenRecord.ListenedSeconds"/> or a skip uploaded again as a listen
+    /// (<see cref="ListenRecord.Skipped"/>): the row takes them and a new sequence, so the user's
+    /// other devices read it again. Neither ever goes back: the total only grows, so the largest
+    /// is the latest, and a skip that counted stays counted.
     /// </summary>
     /// <param name="userId">The user the listens belong to.</param>
     /// <param name="listens">The listens to store.</param>
@@ -70,8 +74,8 @@ public sealed class ListenHistoryStore : IDisposable
             using var cmd = _connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = @"
-                INSERT OR IGNORE INTO Listens (UserId, ListenId, ItemId, PlayedAt, DeviceId, ContextType, ContextId)
-                VALUES ($user, $listen, $item, $playedAt, $device, $contextType, $contextId);";
+                INSERT OR IGNORE INTO Listens (UserId, ListenId, ItemId, PlayedAt, DeviceId, ContextType, ContextId, ListenedSeconds, Skipped)
+                VALUES ($user, $listen, $item, $playedAt, $device, $contextType, $contextId, $seconds, $skipped);";
 
             var user = cmd.Parameters.Add("$user", SqliteType.Text);
             var listen = cmd.Parameters.Add("$listen", SqliteType.Text);
@@ -80,6 +84,8 @@ public sealed class ListenHistoryStore : IDisposable
             var device = cmd.Parameters.Add("$device", SqliteType.Text);
             var contextType = cmd.Parameters.Add("$contextType", SqliteType.Text);
             var contextId = cmd.Parameters.Add("$contextId", SqliteType.Text);
+            var seconds = cmd.Parameters.Add("$seconds", SqliteType.Real);
+            var skipped = cmd.Parameters.Add("$skipped", SqliteType.Integer);
 
             user.Value = FormatId(userId);
             foreach (var record in listens)
@@ -90,7 +96,14 @@ public sealed class ListenHistoryStore : IDisposable
                 device.Value = record.DeviceId;
                 contextType.Value = record.ContextType;
                 contextId.Value = (object?)record.ContextId ?? DBNull.Value;
-                added += cmd.ExecuteNonQuery();
+                seconds.Value = (object?)record.ListenedSeconds ?? DBNull.Value;
+                skipped.Value = record.Skipped ? 1 : 0;
+                var inserted = cmd.ExecuteNonQuery();
+                added += inserted;
+                if (inserted == 0 && (record.ListenedSeconds is not null || !record.Skipped))
+                {
+                    Revise(tx, userId, record);
+                }
             }
 
             tx.Commit();
@@ -100,15 +113,86 @@ public sealed class ListenHistoryStore : IDisposable
     }
 
     /// <summary>
+    /// Moves a stored listen to the end of the feed with a larger heard time, or as the listen a
+    /// stored skip became. Deleted and inserted again, so AUTOINCREMENT hands it a sequence no
+    /// row has had: a device past the old one reads it again, and its client keeps the larger
+    /// value and the completion.
+    /// </summary>
+    private void Revise(SqliteTransaction tx, Guid userId, ListenRecord upload)
+    {
+        ListenRecord? stored = null;
+        long seq = 0;
+        using (var select = _connection.CreateCommand())
+        {
+            select.Transaction = tx;
+            select.CommandText = @"
+                SELECT Seq, ItemId, PlayedAt, DeviceId, ContextType, ContextId, ListenedSeconds, Skipped
+                FROM Listens WHERE UserId = $user AND ListenId = $listen;";
+            select.Parameters.AddWithValue("$user", FormatId(userId));
+            select.Parameters.AddWithValue("$listen", upload.ListenId);
+            using var reader = select.ExecuteReader();
+            if (reader.Read())
+            {
+                seq = reader.GetInt64(0);
+                stored = new ListenRecord(
+                    upload.ListenId,
+                    Guid.Parse(reader.GetString(1), CultureInfo.InvariantCulture),
+                    reader.GetInt64(2),
+                    reader.GetString(3),
+                    reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.IsDBNull(6) ? null : reader.GetDouble(6),
+                    reader.GetInt64(7) != 0);
+            }
+        }
+
+        // Only the device that made a listen measures or completes it; any other upload of its
+        // id is a copy.
+        if (stored == null || stored.DeviceId != upload.DeviceId)
+        {
+            return;
+        }
+
+        var raisesHeard = upload.ListenedSeconds is double heard
+            && (stored.ListenedSeconds is not double known || heard > known);
+        var counts = stored.Skipped && !upload.Skipped;
+        if (!raisesHeard && !counts)
+        {
+            return;
+        }
+
+        using var move = _connection.CreateCommand();
+        move.Transaction = tx;
+        move.CommandText = @"
+            DELETE FROM Listens WHERE Seq = $seq;
+            INSERT INTO Listens (UserId, ListenId, ItemId, PlayedAt, DeviceId, ContextType, ContextId, ListenedSeconds, Skipped)
+            VALUES ($user, $listen, $item, $playedAt, $device, $contextType, $contextId, $seconds, $skipped);";
+        move.Parameters.AddWithValue("$seq", seq);
+        move.Parameters.AddWithValue("$user", FormatId(userId));
+        move.Parameters.AddWithValue("$listen", stored.ListenId);
+        move.Parameters.AddWithValue("$item", FormatId(stored.ItemId));
+        move.Parameters.AddWithValue("$playedAt", stored.PlayedAt);
+        move.Parameters.AddWithValue("$device", stored.DeviceId);
+        move.Parameters.AddWithValue("$contextType", stored.ContextType);
+        move.Parameters.AddWithValue("$contextId", (object?)stored.ContextId ?? DBNull.Value);
+        var seconds = raisesHeard ? upload.ListenedSeconds : stored.ListenedSeconds;
+        move.Parameters.AddWithValue("$seconds", (object?)seconds ?? DBNull.Value);
+        move.Parameters.AddWithValue("$skipped", stored.Skipped && upload.Skipped ? 1 : 0);
+        move.ExecuteNonQuery();
+    }
+
+    /// <summary>
     /// Returns a user's listens made on devices other than <paramref name="excludingDeviceId"/>,
     /// with a sequence above <paramref name="since"/>, oldest first.
     /// </summary>
     /// <param name="userId">The user whose listens to read.</param>
-    /// <param name="excludingDeviceId">The calling device, whose own listens are left out.</param>
+    /// <param name="excludingDeviceId">The calling device, whose own listens are left out;
+    /// <see langword="null"/> for every device's (a device that signed out holds none of its own).</param>
     /// <param name="since">The cursor from the previous page; 0 to read from the start.</param>
     /// <param name="limit">The most listens to return.</param>
-    /// <returns>The page. Its cursor moves past the caller's own listens too.</returns>
-    public ListenPage GetSince(Guid userId, string excludingDeviceId, long since, int limit)
+    /// <param name="includeSkips">Skips too. An older client would store one as a listen.</param>
+    /// <returns>The page. Its cursor moves past the rows left out too.</returns>
+    public ListenPage GetSince(Guid userId, string? excludingDeviceId, long since, int limit, bool includeSkips = false)
     {
         var listens = new List<ListenRecord>();
         long lastSeq = since;
@@ -119,14 +203,17 @@ public sealed class ListenHistoryStore : IDisposable
             using (var cmd = _connection.CreateCommand())
             {
                 cmd.CommandText = @"
-                    SELECT Seq, ListenId, ItemId, PlayedAt, DeviceId, ContextType, ContextId
+                    SELECT Seq, ListenId, ItemId, PlayedAt, DeviceId, ContextType, ContextId, ListenedSeconds, Skipped
                     FROM Listens
-                    WHERE UserId = $user AND Seq > $since AND DeviceId <> $device
+                    WHERE UserId = $user AND Seq > $since
+                      AND ($device IS NULL OR DeviceId <> $device)
+                      AND ($skips = 1 OR Skipped = 0)
                     ORDER BY Seq
                     LIMIT $limit;";
                 cmd.Parameters.AddWithValue("$user", FormatId(userId));
                 cmd.Parameters.AddWithValue("$since", since);
-                cmd.Parameters.AddWithValue("$device", excludingDeviceId);
+                cmd.Parameters.AddWithValue("$device", (object?)excludingDeviceId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$skips", includeSkips ? 1 : 0);
                 cmd.Parameters.AddWithValue("$limit", limit + 1);
 
                 using var reader = cmd.ExecuteReader();
@@ -145,14 +232,16 @@ public sealed class ListenHistoryStore : IDisposable
                         reader.GetInt64(3),
                         reader.GetString(4),
                         reader.GetString(5),
-                        reader.IsDBNull(6) ? null : reader.GetString(6)));
+                        reader.IsDBNull(6) ? null : reader.GetString(6),
+                        reader.IsDBNull(7) ? null : reader.GetDouble(7),
+                        reader.GetInt64(8) != 0));
                 }
             }
 
             if (!hasMore)
             {
-                // Nothing else of another device's is waiting, so step over the caller's own rows
-                // as well: the next read starts past everything stored so far.
+                // Nothing else the caller reads is waiting, so step over the rows it left out as
+                // well: the next read starts past everything stored so far.
                 using var cmd = _connection.CreateCommand();
                 cmd.CommandText = "SELECT MAX(Seq) FROM Listens WHERE UserId = $user AND Seq > $since";
                 cmd.Parameters.AddWithValue("$user", FormatId(userId));
@@ -230,6 +319,8 @@ public sealed class ListenHistoryStore : IDisposable
                 DeviceId TEXT NOT NULL,
                 ContextType TEXT NOT NULL,
                 ContextId TEXT,
+                ListenedSeconds REAL,
+                Skipped INTEGER NOT NULL DEFAULT 0,
                 UNIQUE (UserId, ListenId)
             );
 
@@ -240,6 +331,31 @@ public sealed class ListenHistoryStore : IDisposable
                 Value TEXT NOT NULL
             );";
         cmd.ExecuteNonQuery();
+
+        // A store from before the heard time: its listens read as not measured.
+        if (!HasColumn("Listens", "ListenedSeconds"))
+        {
+            using var alter = _connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Listens ADD COLUMN ListenedSeconds REAL";
+            alter.ExecuteNonQuery();
+        }
+
+        // A store from before skips: every row it holds is a listen.
+        if (!HasColumn("Listens", "Skipped"))
+        {
+            using var alter = _connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Listens ADD COLUMN Skipped INTEGER NOT NULL DEFAULT 0";
+            alter.ExecuteNonQuery();
+        }
+    }
+
+    private bool HasColumn(string table, string column)
+    {
+        using var cmd = _connection.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM pragma_table_info($table) WHERE name = $column";
+        cmd.Parameters.AddWithValue("$table", table);
+        cmd.Parameters.AddWithValue("$column", column);
+        return cmd.ExecuteScalar() != null;
     }
 
     private string LoadOrMintEpoch()

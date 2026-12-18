@@ -36,4 +36,21 @@ public sealed class ListenDto
     /// (the caller's own device id is used).
     /// </summary>
     public string? DeviceId { get; set; }
+
+    /// <summary>
+    /// Gets or sets how long the listen was heard, in seconds, as the device that made it
+    /// measured it; <see langword="null"/> when it wasn't measured. The total grows while the
+    /// listen plays, so a device uploads the listen again with a larger value (see
+    /// <see cref="Services.ListenHistoryStore.Add"/>).
+    /// </summary>
+    public double? ListenedSeconds { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this is a skip: a play that never counted, which
+    /// Jellyfin still recorded as a play when it started. <see langword="null"/> or
+    /// <see langword="false"/>: a listen (an older client never sends it, an older plugin ignores
+    /// it — so a client sends skips only to a plugin whose feed says <see cref="ListensResponse.Skips"/>).
+    /// A skip uploaded again as a listen becomes one; a listen never becomes a skip.
+    /// </summary>
+    public bool? Skipped { get; set; }
 }

@@ -128,12 +128,15 @@ public class SyncPageCostTests
         });
         var albums = Enumerable.Range(0, 50).Select(_ => new MusicAlbum { Id = Guid.NewGuid() }).ToList();
 
-        PageTracks.Load(albums, user: null, manager);
+        PageTracks.Load(albums, manager);
 
         var query = Assert.Single(queries);
         Assert.Equal(albums.Select(a => a.Id), query.AncestorIds);
         Assert.True(query.Recursive);
         Assert.Equal(new[] { BaseItemKind.Audio }, query.IncludeItemTypes);
+        // No user: with one, Jellyfin 10.11 drops the tracks the user's parental rules hide,
+        // and an explicit track approved for a tag-blocked user would never sync.
+        Assert.Null(query.User);
         // The per-album query's own defaults: what each track carries is unchanged.
         Assert.True(query.DtoOptions.EnableImages);
         Assert.True(query.DtoOptions.EnableUserData);
@@ -151,7 +154,7 @@ public class SyncPageCostTests
         });
         var columnsOnly = ItemQueryOptions.ColumnsOnly();
 
-        PageTracks.Load(new[] { new MusicAlbum { Id = Guid.NewGuid() } }, user: null, manager, columnsOnly);
+        PageTracks.Load(new[] { new MusicAlbum { Id = Guid.NewGuid() } }, manager, columnsOnly);
 
         Assert.Same(columnsOnly, seen!.DtoOptions);
     }
@@ -162,7 +165,7 @@ public class SyncPageCostTests
         // An ancestor query with no ancestors would list every track on the server.
         var manager = Proxy(call => throw new InvalidOperationException(call.Method.Name));
 
-        Assert.Empty(PageTracks.Load(Array.Empty<MusicAlbum>(), user: null, manager));
+        Assert.Empty(PageTracks.Load(Array.Empty<MusicAlbum>(), manager));
     }
 
     [Fact]

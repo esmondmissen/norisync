@@ -300,22 +300,26 @@ Feed timestamps are strictly increasing, so a page's `LatestTimestamp` /
 
 JSON-only, **anonymous**. Returns `{ "Id": Guid, "Name": string, "Version": string,
 "LidarrConfigured": bool, "AlbumRequestsBackend": "Lidarr" | "SoulSync" | null,
-"TrackRequestsConfigured": bool, "AudioMuseInstalled": bool, "AudioMuseEnabled": bool,
+"TrackRequestsConfigured": bool, "RequestsAvailable": bool | null, "AudioMuseInstalled": bool, "AudioMuseEnabled": bool,
 "AudioMuseVersion": string | null, "Features": string[] }`. Used for server discovery and
 version negotiation. `Features` names the optional APIs this build offers, so a client checks
 for one instead of comparing build numbers: `"playback"` (§3.20), `"loudness"`
 (`NormalizationGain` on tracks and albums, reconciled as §3.1 describes; `TruePeak`
 on waveform rows, §4.9; `LoudnessScanLibraryIds`, §3.10), `"loudnessSnapshot"`
-(`/loudness`, §3.2a, and pages that read their albums from the database).
+(`/loudness`, §3.2a, and pages that read their albums from the database), `"userAccess"`
+(§3.23, and the access fields of §3.10), `"libraryAdds"` (§3.24).
 Older builds send no `Features`; read its absence as none.
 `LidarrConfigured` is `true` when **album requests** are available on either backend (named
 for Lidarr, the first): Lidarr's URL and key are set, or SoulSync's are with its
-Lidarr-compatible API on (`SoulSyncAlbumsEnabled`) — *and*, when `LidarrRequireAdmin` is
-enabled, the calling user is a Jellyfin administrator. Anonymous callers always see `false`
-in the admin-gated case. `AlbumRequestsBackend` names the backend new album requests go to
+Lidarr-compatible API on (`SoulSyncAlbumsEnabled`) — *and* the calling user may request albums
+(§3.23: what an administrator set for them, else `LidarrRequireAdmin`'s default; an
+administrator always may). Anonymous callers see `false` unless `LidarrRequireAdmin` is off. `AlbumRequestsBackend` names the backend new album requests go to
 (§3.16), `null` whenever `LidarrConfigured` is false; older builds send none (read it as
 `"Lidarr"`). `TrackRequestsConfigured` is `true` when **song requests** (§3.21) are
-available: SoulSync's URL and key are set, under the same admin gate.
+available: SoulSync's URL and key are set, and the caller may request songs (§3.23).
+`RequestsAvailable` says whether either kind is set up at all, whatever the caller may do, so a
+user who may no longer request still lists and cancels their own requests; `null` for an
+anonymous caller and from builds without `"userAccess"`.
 `AudioMuseInstalled` is `true` when the third-party AudioMuse AI plugin
 (matched by manifest GUID `e3831be1-c025-4ebc-bc79-121ad0dfc4e1`) is present on the server;
 `AudioMuseEnabled` additionally requires it to be enabled and supported, and
@@ -341,7 +345,11 @@ Response shape:
 ```json
 {
   "AllowDownloads": true,
-  "LoudnessScanLibraryIds": ["3c1f…"]
+  "LoudnessScanLibraryIds": ["3c1f…"],
+  "AllowExplicit": false,
+  "ApprovedExplicitTrackIds": ["9a2e…"],
+  "MayRequestAlbums": true,
+  "MayRequestSongs": false
 }
 ```
 
@@ -349,6 +357,9 @@ Response shape:
 |-------|------|--------|
 | `AllowDownloads` | bool | `PermissionKind.EnableContentDownloading` on the user. |
 | `LoudnessScanLibraryIds` | Guid[] | The libraries (collection folders) visible to the user whose *Enable LUFS scan* option is on: the ones Jellyfin's Audio Normalization task measures. Absent from builds without `"loudness"`. |
+| `AllowExplicit` | bool | Whether the user may see and play explicit tracks (§3.23). The client enforces it: every track still syncs with its `Explicit` flag. Absent from builds without `"userAccess"` (read as `true`). |
+| `ApprovedExplicitTrackIds` | Guid[] | The explicit tracks an administrator approved for everyone without explicit access; empty when `AllowExplicit` is `true`. |
+| `MayRequestAlbums` / `MayRequestSongs` | bool | Whether the user may request albums / songs (§3.23), whether or not that kind is set up. |
 
 New fields will be added with the same additive rules as the MessagePack DTOs —
 clients should ignore unknown JSON properties. Returns `403` if the request
@@ -858,11 +869,36 @@ A listen:
 | `ContextType` | string | What it was played from: `album`, `playlist`, `artist`, `station`, … (≤ 32 chars). |
 | `ContextId` | string? | The id of that album / playlist / artist when it is a server item; otherwise `null`. |
 | `DeviceId` | string | Responses only: the device that made the listen. Ignored on upload. |
+| `ListenedSeconds` | number? | How long the listen was heard, in seconds, as the device that made it measured it (pauses and skipped-over audio don't count). Absent or `null`: not measured (an older client) — never `0`. Optional both ways: an older plugin ignores it, an older client never sends it. |
+| `Skipped` | bool? | `true`: a **skip** — a play that never counted as a listen. Absent, `null` or `false`: a listen. See *Skips* below. |
+
+**Skips.** Jellyfin counts a play — `PlayCount + 1`, `LastPlayedDate` now — when playback
+*starts*, so every skip reaches the user's devices through the sync feed as a play. A client
+that rebuilds history from those plays can only tell Nori's skip from a listen in another
+client if it knows the skip, so devices share their skips here too. They are kept apart from
+listens and served only to a client that asks (`skips=true`): an older client would store one
+as a listen. A client sends skips only to a plugin whose feed says `"Skips": true`; an older
+plugin ignores the field and would store each as a listen.
 
 #### `POST /api/norisync/listens`
 
 Body `{ "Listens": [ … ] }`, at most **500** per request. Idempotent: a listen whose `Id`
 the user already has is left untouched, so a client simply retries a failed upload.
+
+**The heard time grows after the upload.** A client uploads a listen once it counts, while it
+is still playing, and uploads it again (same `Id`) whenever its total has grown. The one thing
+a repeat upload changes is `ListenedSeconds`, and only when it comes from the device that made
+the listen and is **larger** than the stored value (or none is stored): the total only grows,
+so the largest is the latest, and a late retry of an early upload never lowers it. A raised
+listen moves to the end of the feed (a new sequence number), so every other device reads it
+again and keeps the larger value; nothing is added up, so nothing counts twice. A
+`ListenedSeconds` that isn't a number from 0 to 86 400 is stored as none — it never refuses the
+listen.
+
+**A skip that counts after all** (a long pause before the play threshold) is uploaded again
+(same `Id`) without `Skipped`, from the device that made it: it becomes a listen and moves to
+the end of the feed, as a raised heard time does. A listen never becomes a skip, and another
+device's upload of the id changes neither.
 
 Response `200`: `{ "Epoch": "…", "Accepted": 12 }` — `Accepted` counts the listens that
 were new.
@@ -871,18 +907,25 @@ were new.
   `PlayedAt` more than 24 h ahead of the server clock, or no device id.
 - `403` — the request isn't tied to a Jellyfin user. `503` — plugin not initialised.
 
-#### `GET /api/norisync/listens?since=<cursor>&limit=<n>`
+#### `GET /api/norisync/listens?since=<cursor>&limit=<n>&skips=true&includeOwn=true`
 
 The caller's listens **made on other devices**, in the order the server stored them.
 `since` is the `NextSince` of the previous response (`0` the first time); `limit` defaults
 to and is capped at **1000**.
 
+- `skips=true` — skips too (`"Skipped": true`). Without it, none: the cursor steps over them.
+- `includeOwn=true` — the caller's own listens too. A device keeps its device id through a
+  sign-out that wipes its history, so without this it never reads back what it made before.
+  A client asks for them on any read from `since=0`, until it reaches the end.
+
 ```json
 {
   "Epoch": "6f1d…",
-  "Listens": [ { "Id": "…", "ItemId": "…", "PlayedAt": 1794000000000, "ContextType": "album", "ContextId": "…", "DeviceId": "…" } ],
+  "Listens": [ { "Id": "…", "ItemId": "…", "PlayedAt": 1794000000000, "ContextType": "album", "ContextId": "…", "DeviceId": "…", "ListenedSeconds": 212.4 } ],
   "NextSince": 4812,
-  "HasMore": false
+  "HasMore": false,
+  "HeardTime": true,
+  "Skips": true
 }
 ```
 
@@ -893,6 +936,19 @@ to and is capped at **1000**.
   A client that sees a different epoch from the one it stored its cursor under must start
   again from `since=0` **and re-upload all of its own listens** — that is how the devices
   put a lost history back.
+- **A listen can arrive more than once**, when its device raised its `ListenedSeconds`. A
+  client keeps the larger of what it holds and what arrives, and changes nothing else.
+- **`HeardTime: true`** says this plugin keeps `ListenedSeconds`. One without the field accepts
+  an upload that carries a heard time and stores none, so the client can't tell from the upload.
+  A client that sees `HeardTime` on a server for the first time — or again after a response
+  without it — uploads its own measured listens again (the repeat upload above raises what the
+  server lacks) and reads once more from `since=0` (it may have read these listens before it
+  could store a heard time). Absent: an older plugin; heard times sent to it are lost.
+- **`Skips: true`** says this plugin keeps skips apart from listens and answers `skips` and
+  `includeOwn`. Absent: an older plugin, which ignores both parameters. A client that sees it on
+  a server for the first time — or again after a response without it — reads once more from
+  `since=0` with `includeOwn=true` (the other devices' skips, and its own listens from before a
+  sign-out, lie behind its cursor), and only then sends its skips.
 - Listens are kept when their item is deleted; clients skip listens for items they don't
   have. A deleted user's listens are removed by the orphan prune.
 
@@ -1116,6 +1172,129 @@ first PTS at 10.0 s, so the stream itself doesn't carry the priming. `Fingerprin
 whenever the encoder setup can: another encoder, another FFmpeg build (an update, a custom path),
 another Jellyfin. A client that measured the priming re-measures when it changes. `FfmpegVersion`
 is null when Jellyfin reports none. Older plugins answer 404.
+
+### 3.23 User access `/api/norisync/users`, `/api/norisync/explicit/approved`
+
+Admin only (`RequiresElevation`), JSON, offered when `/info`'s `Features` holds `"userAccess"`.
+What an administrator lets each other user do in Nori: play explicit tracks, request albums,
+request songs. Stored in the plugin's own database (`useraccess.db`), never the plugin
+configuration, so saving the settings page can't reset it. An administrator may always do
+everything and can't be restricted.
+
+- **Defaults.** A field never set follows the server: requests follow `LidarrRequireAdmin`
+  (on = only administrators); explicit tracks are allowed, unless the user's Jellyfin policy
+  blocks the `Explicit` tag — then the user is recorded as blocked the first time they're read,
+  and stays blocked if that Jellyfin block is later taken off.
+- **Explicit tracks are enforced by the client.** The sync applies none of Jellyfin's parental
+  rules (blocked or allowed tags, ratings): every track in the user's libraries syncs, flagged,
+  and Nori hides or plays it. A change applies on the device at once, with no resync. Jellyfin
+  itself still refuses downloads and likes of a track its own policy blocks, so the Users page
+  asks the administrator to remove a Jellyfin `Explicit` block (`JellyfinBlocksExplicit`).
+- **Requests are enforced here**: every request route answers `403` to a user who may not
+  request that kind (album routes: request, releases, grab, search again, artist monitoring;
+  song routes: request, retry). Listing and cancelling one's own requests stay open.
+
+#### `GET /api/norisync/users`
+
+```json
+{ "Users": [ { "UserId": "…", "Name": "Jane", "IsDisabled": false, "ImageTag": "8dd2f…",
+               "AllowExplicit": false, "RequestAlbums": true, "RequestSongs": false,
+               "JellyfinBlocksExplicit": true } ],
+  "AlbumRequestsAvailable": true, "SongRequestsAvailable": false }
+```
+
+Every non-administrator, by name, with what they may do after the defaults. `ImageTag` (null
+without a picture) changes when the user's picture does: the picture is Jellyfin's
+`GET /UserImage?userId={UserId}&tag={ImageTag}` (authenticated).
+
+#### `POST /api/norisync/users/{userId}`
+
+Body `{ "AllowExplicit"?: bool, "RequestAlbums"?: bool, "RequestSongs"?: bool }`: the fields to
+change; a missing one stays. Returns the user as in the list; `400` for an administrator, `404`
+for no such user.
+
+#### `GET /api/norisync/explicit/approved`
+
+`{ "TrackIds": ["…"] }`, most recently approved first. One list for every user without explicit
+access.
+
+#### `PUT` / `DELETE /api/norisync/explicit/approved/{trackId}`
+
+Approves a track (`404` when the id isn't a track) or takes the approval back (always `204`).
+
+#### Pushes
+
+After a change, the affected users' Nori sockets that talked in the last 60 s (a user's own
+change; every user recorded without explicit access for an approval) get a `GeneralCommand` /
+`SendString` with `Arguments: { "NoriSync": "user.access" }` and nothing else. The device then
+reads §3.10 and §3.7 again. A device that isn't connected reads them on its next sync.
+
+### 3.24 Library adds `/api/norisync/library/adds`
+
+JSON-only, offered when `/info`'s `Features` holds `"libraryAdds"`. In Nori a library can be
+set to show only what the user adds: its albums and songs sync like any other's but stay out
+of the user's library until added (or liked, downloaded, put in a playlist). These routes share
+what a user added, and took out again, among their devices. Every call reads or writes the
+caller's own adds; the device is the request's `DeviceId`, and a request without one is refused.
+
+A change:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `ItemId` | string | The album or audio item, a GUID in any standard format (served back compact, `N`). |
+| `Kind` | string | `album` or `track`. |
+| `Added` | bool | Whether the item is in the library after the change; `false` is a removal. |
+| `At` | int64 | When the change was made, Unix **milliseconds** on the client's clock. |
+| `DeviceId` | string | Responses only: the device that made the change. Ignored on upload. |
+
+**The newest change of an item wins**, by `At`; a tie keeps the stored change. A client stamps a
+change past any change of the item it has seen (at least 1 ms later), so a change made after
+reading another device's wins over it whatever the two clocks say. Only the latest change of each
+item is kept, removals included (a removal must reach the devices that still show the item).
+
+#### `POST /api/norisync/library/adds`
+
+Body `{ "Changes": [ … ] }`, at most **500** per request. A change older than (or as old as)
+the stored one is ignored, so a client simply retries a failed upload. Response `200`:
+`{ "Epoch": "…", "Applied": 3, "Refused": 0 }`: the changes stored, and the malformed ones
+skipped (no GUID `ItemId`, an unknown `Kind`, an `At` ≤ 0). One bad change never refuses the
+batch. An `At` more than 24 h ahead of the server clock (a device clock set ahead) is stored at
+the server's time.
+
+- `400`: more than 500 changes, or no device id. (Plugins before `Refused` answered `400` to a
+  whole batch holding one malformed or far-future change; a client sets such a change aside.)
+- `403`: the request isn't tied to a Jellyfin user. `503`: plugin not initialised.
+
+When a change is stored, the user's Nori sockets that talked in the last 60 s get a
+`GeneralCommand` / `SendString` with `Arguments: { "NoriSync": "library.adds" }` and nothing
+else: the device reads the feed.
+
+#### `GET /api/norisync/library/adds?since=<cursor>&limit=<n>&includeOwn=<bool>`
+
+The changes stored by the caller's **other** devices, in the order the server stored them.
+`limit` defaults to and is capped at **1000**.
+
+`includeOwn=true` returns the caller's own changes too. A device that signed out holds none of
+its changes but keeps its `DeviceId`, so it sends this on every page while it reads the feed from
+`since=0` again, until a page comes back with `HasMore: false`. An older plugin ignores the
+parameter.
+
+```json
+{
+  "Epoch": "6f1d…",
+  "Changes": [ { "ItemId": "…", "Kind": "album", "Added": true, "At": 1794000000000, "DeviceId": "…" } ],
+  "NextSince": 912,
+  "HasMore": false
+}
+```
+
+The cursor and `Epoch` work as §3.19's: `NextSince` is a sequence number that steps over the
+caller's own changes too (store it even when `Changes` is empty), a stored change takes a new
+sequence (so a device past its old one reads it again), and a client that sees a new `Epoch`
+reads from `since=0` and uploads all of its changes again. Changes are kept when their item is
+deleted; a deleted user's are removed by the orphan prune.
+
+Clients treat `404` on either route as **"plugin too old"**, and keep the adds in iCloud instead.
 
 ## 4. MessagePack DTO definitions
 

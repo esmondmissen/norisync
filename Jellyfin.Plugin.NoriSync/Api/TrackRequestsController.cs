@@ -79,7 +79,7 @@ public class TrackRequestsController : ControllerBase
     /// <summary>
     /// Requests a song. The body's hints (title, artist, album…) come from the MusicBrainz result
     /// the app shows; a missing title or artist is read from MusicBrainz. Gated by
-    /// <c>LidarrRequireAdmin</c>.
+    /// <see cref="RequestCallers.MayRequestSongs"/>.
     /// </summary>
     /// <param name="recordingMbid">The MusicBrainz recording id.</param>
     /// <param name="hints">What the app knows about the song; may be empty.</param>
@@ -155,7 +155,7 @@ public class TrackRequestsController : ControllerBase
         }
 
         var user = RequestCallers.Resolve(this);
-        if (user == null || !RequestCallers.MayRequest(user))
+        if (user == null || !RequestCallers.MayRequestSongs(user))
         {
             return Forbid();
         }

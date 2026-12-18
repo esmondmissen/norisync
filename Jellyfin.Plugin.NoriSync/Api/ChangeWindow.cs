@@ -23,7 +23,7 @@ namespace Jellyfin.Plugin.NoriSync.Api;
 /// <c>GetItemById</c> and a parent-walking <c>IsVisible</c> per track, the first page took
 /// longer than a client waits, so the delta never got past it. Items are therefore read in
 /// batched list queries (which also stay out of Jellyfin's small item LRU, keeping the parents
-/// that visibility walks cached), a track of an album sent whole is never looked at twice, and
+/// the library-scope walk reads cached), a track of an album sent whole is never looked at twice, and
 /// the controller memoises the result for the window.
 /// </remarks>
 internal sealed class ChangeWindow
@@ -73,19 +73,18 @@ internal sealed class ChangeWindow
     /// <summary>
     /// Resolves a window's changes against the library as it is now. The rules are the
     /// per-record ones <c>/changes</c> always applied: a tombstone only for an item still gone
-    /// (ids come from paths, so a rescan can delete and re-create one under the same id), a
-    /// changed track only if the user can see it, an album only if the user can see it and it
-    /// is in scope.
+    /// (ids come from paths, so a rescan can delete and re-create one under the same id), and
+    /// an album only if it is in scope. Jellyfin's parental rules (blocked tags, ratings) are not
+    /// applied: every track syncs, and Nori enforces explicit songs itself
+    /// (<see cref="UserAccessRules"/>). Which libraries a user may see is checked on the request.
     /// </summary>
     /// <param name="changes">The window's distinct changes.</param>
     /// <param name="libraryManager">The library manager.</param>
-    /// <param name="user">The requesting user, or null for no visibility check.</param>
     /// <param name="isInScope">Whether an album belongs to the requested libraries.</param>
     /// <returns>The resolved window.</returns>
     public static ChangeWindow Resolve(
         IReadOnlyCollection<ChangedItem> changes,
         ILibraryManager libraryManager,
-        User? user,
         Func<MusicAlbum, bool> isInScope)
     {
         var items = LoadItems(libraryManager, changes.Select(c => c.ItemId), ItemQueryOptions.ColumnsOnly());
@@ -149,7 +148,7 @@ internal sealed class ChangeWindow
         var changedTracksByAlbum = new Dictionary<Guid, HashSet<Guid>>();
         foreach (var track in changedTracks.Values)
         {
-            if (fullAlbumIds.Contains(track.ParentId) || (user != null && !track.IsVisible(user)))
+            if (fullAlbumIds.Contains(track.ParentId))
             {
                 continue;
             }
@@ -176,7 +175,6 @@ internal sealed class ChangeWindow
         {
             if (items.TryGetValue(id, out var item)
                 && item is MusicAlbum album
-                && (user == null || album.IsVisible(user))
                 && isInScope(album))
             {
                 albums.Add(album);

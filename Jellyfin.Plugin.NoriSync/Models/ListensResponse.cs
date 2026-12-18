@@ -29,4 +29,20 @@ public sealed class ListensResponse
     /// Gets or sets a value indicating whether more listens are waiting past this page.
     /// </summary>
     public bool HasMore { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this plugin keeps <see cref="ListenDto.ListenedSeconds"/>.
+    /// A plugin without the field drops the heard times it is sent, and the client believes them
+    /// stored: a client that sees this for the first time sends its measured listens again and
+    /// reads from 0.
+    /// </summary>
+    public bool HeardTime { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this plugin keeps skips apart from listens
+    /// (<see cref="ListenDto.Skipped"/>), serves them on <c>skips=true</c>, and serves the
+    /// caller's own listens on <c>includeOwn=true</c>. An older plugin would store an uploaded
+    /// skip as a listen and ignores both parameters.
+    /// </summary>
+    public bool Skips { get; set; } = true;
 }
