@@ -99,6 +99,12 @@
                     </button>
                     <div class="fieldDescription">Manage Primary / Backdrop / Logo images and looping video artwork for artists and albums.</div>
                 </div>
+                <div class="verticalSection">
+                    <button is="emby-button" type="button" id="OpenUsersManager" class="raised block emby-button">
+                        <span>Manage Users</span>
+                    </button>
+                    <div class="fieldDescription">Choose who may play explicit songs and request music in Nori, and approve explicit songs for everyone.</div>
+                </div>
 
                 <form id="NoriSyncConfigForm">
                     <div class="nsSections">
@@ -162,7 +168,7 @@
                                         <input id="LidarrRequireAdmin" name="LidarrRequireAdmin" type="checkbox" is="emby-checkbox" />
                                         <span>Restrict requests to administrators</span>
                                     </label>
-                                    <div class="fieldDescription">When enabled, only Jellyfin admins can submit requests: albums and artists (Lidarr or SoulSync) and songs (SoulSync). Search and cover lookups remain available to any authenticated user.</div>
+                                    <div class="fieldDescription">The default for everyone you haven't set under Manage Users: when enabled, only Jellyfin admins can submit requests for albums and artists (Lidarr or SoulSync) and songs (SoulSync). Search and cover lookups remain available to any authenticated user.</div>
                                 </div>
 
                                 <div class="selectContainer">
@@ -768,6 +774,9 @@
 
             el('#OpenArtworkManager').addEventListener('click', function () {
                 Dashboard.navigate('configurationpage?name=NoriSyncArtwork');
+            });
+            el('#OpenUsersManager').addEventListener('click', function () {
+                Dashboard.navigate('configurationpage?name=NoriSyncUsers');
             });
 
             page.addEventListener('pageshow', function () {

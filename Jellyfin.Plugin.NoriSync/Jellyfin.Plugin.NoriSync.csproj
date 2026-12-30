@@ -52,6 +52,8 @@
     <EmbeddedResource Include="Configuration\configPage.html" />
     <None Remove="Configuration\artworkManager.html" />
     <EmbeddedResource Include="Configuration\artworkManager.html" />
+    <None Remove="Configuration\usersManager.html" />
+    <EmbeddedResource Include="Configuration\usersManager.html" />
   </ItemGroup>
 
   <ItemGroup>

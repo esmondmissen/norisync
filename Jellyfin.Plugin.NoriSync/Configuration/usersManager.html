@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>NoriSync Users</title>
+</head>
+<body>
+    <div id="NoriSyncUsersPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button">
+        <style>
+            /* Scoped to the page because the dashboard is one document. The switches are plain
+               checkboxes: rows are built by script, and nothing on a plugin page guarantees
+               emby-checkbox has been registered by then. */
+            #NoriSyncUsersPage [hidden] { display: none !important; }
+            #NoriSyncUsersPage .nuList {
+                list-style: none;
+                margin: 1em 0 0;
+                padding: 0;
+                border-top: 1px solid rgba(128, 128, 128, .25);
+            }
+            #NoriSyncUsersPage .nuRow {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: .75em 1em;
+                padding: .9em .25em;
+                border-bottom: 1px solid rgba(128, 128, 128, .25);
+            }
+            #NoriSyncUsersPage .nuPicture {
+                flex: none;
+                position: relative;
+                width: 3em;
+                height: 3em;
+                border-radius: 50%;
+                overflow: hidden;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: rgba(128, 128, 128, .3);
+                font-weight: 600;
+            }
+            #NoriSyncUsersPage .nuPicture.nuCover { border-radius: 6px; }
+            #NoriSyncUsersPage .nuPicture img {
+                position: absolute;
+                inset: 0;
+                width: 100%;
+                height: 100%;
+                object-fit: cover;
+            }
+            #NoriSyncUsersPage .nuText { flex: 1 1 10em; min-width: 0; }
+            #NoriSyncUsersPage .nuName { font-weight: 600; overflow-wrap: anywhere; }
+            #NoriSyncUsersPage .nuDetail { font-size: .9em; opacity: .7; overflow-wrap: anywhere; }
+            #NoriSyncUsersPage .nuSwitches { display: flex; flex-wrap: wrap; gap: .75em 1.75em; }
+            #NoriSyncUsersPage .nuSwitch {
+                display: inline-flex;
+                align-items: center;
+                gap: .6em;
+                cursor: pointer;
+            }
+            #NoriSyncUsersPage .nuSwitch input {
+                appearance: none;
+                -webkit-appearance: none;
+                flex: none;
+                position: relative;
+                width: 2.6em;
+                height: 1.5em;
+                margin: 0;
+                border-radius: .75em;
+                background: rgba(128, 128, 128, .55);
+                font: inherit;
+                cursor: pointer;
+                transition: background .15s ease;
+            }
+            #NoriSyncUsersPage .nuSwitch input::after {
+                content: '';
+                position: absolute;
+                top: .2em;
+                left: .2em;
+                width: 1.1em;
+                height: 1.1em;
+                border-radius: 50%;
+                background: #fff;
+                transition: transform .15s ease;
+            }
+            #NoriSyncUsersPage .nuSwitch input:checked { background: #00a4dc; }
+            #NoriSyncUsersPage .nuSwitch input:checked::after { transform: translateX(1.1em); }
+            #NoriSyncUsersPage .nuSwitch input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+            #NoriSyncUsersPage .nuSwitch input[aria-busy="true"],
+            #NoriSyncUsersPage .nuRow button[aria-busy="true"] { opacity: .55; }
+            #NoriSyncUsersPage .nuNote { flex: 1 0 100%; font-size: .9em; }
+            #NoriSyncUsersPage .nuNote:empty { display: none; }
+            #NoriSyncUsersPage [data-state="warn"] { color: #e0a030; }
+            #NoriSyncUsersPage [data-state="error"] { color: #e05a5a; }
+        </style>
+
+        <div data-role="content">
+            <div class="content-primary">
+                <div class="verticalSection">
+                    <h2 style="margin:0 0 .25em">Users</h2>
+                    <p class="fieldDescription" style="margin-top:0">
+                        What each person may do in Nori. Changes save as you make them and reach their devices
+                        straight away. Administrators aren't listed: they can always play explicit songs and make requests.
+                    </p>
+                    <p class="fieldDescription" id="NuRequestsNote" hidden></p>
+                    <div id="NuUsersMessage" class="fieldDescription" role="status"></div>
+                    <button type="button" is="emby-button" id="NuRetry" class="raised emby-button" hidden>
+                        <span>Try again</span>
+                    </button>
+                    <ul id="NuUsers" class="nuList" hidden></ul>
+                </div>
+
+                <div class="verticalSection" style="margin-top:2.5em">
+                    <h2 style="margin:0 0 .25em">Approved explicit songs</h2>
+                    <p class="fieldDescription" style="margin-top:0">
+                        These play for everyone, even people with explicit songs off.
+                    </p>
+                    <div class="inputContainer" style="margin-bottom:0">
+                        <label class="inputLabel inputLabelUnfocused" for="NuSearch">Find an explicit song to approve, by title, artist or album</label>
+                        <input id="NuSearch" type="text" is="emby-input" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div id="NuSearchMessage" class="fieldDescription" role="status"></div>
+                    <ul id="NuResults" class="nuList" hidden></ul>
+                    <h3 id="NuApprovedTitle" tabindex="-1" style="margin:1.5em 0 0;outline:none">Approved</h3>
+                    <div id="NuApprovedMessage" class="fieldDescription" role="status"></div>
+                    <ul id="NuApproved" class="nuList" hidden></ul>
+                </div>
+            </div>
+        </div>
+
+        <script type="text/javascript">
+        (function () {
+            var SEARCH_LIMIT = 20;
+            // Ids go in the query string, so names are read a batch at a time.
+            var IDS_PER_REQUEST = 100;
+
+            // The dashboard can briefly hold an older copy of this page; this script belongs to
+            // the newest, which is appended last.
+            var pages = document.querySelectorAll('#NoriSyncUsersPage');
+            var page = pages[pages.length - 1];
+
+            // Each `…Seq` drops the reply of a read that a newer one has replaced.
+            var state = {
+                usersSeq: 0, approvedSeq: 0, searchSeq: 0, searchTimer: null, approved: null, songs: null, results: [],
+                approvedRows: [], resultRows: [],
+                // Switches being saved, saves made, and whether a list was dropped for one.
+                saving: 0, saves: 0, usersOwed: false,
+                approvedReading: false,
+                // What this page set while the approved list couldn't be read, by song.
+                approvals: {}
+            };
+
+            function el(selector) {
+                return page.querySelector(selector);
+            }
+
+            function make(tag, className, text) {
+                var node = document.createElement(tag);
+                if (className) { node.className = className; }
+                if (text != null) { node.textContent = text; }
+                return node;
+            }
+
+            function say(node, text, isError) {
+                node.textContent = text || '';
+                if (isError) {
+                    node.setAttribute('data-state', 'error');
+                } else {
+                    node.removeAttribute('data-state');
+                }
+            }
+
+            function request(type, path, body) {
+                var options = { type: type, url: ApiClient.getUrl('api/norisync/' + path) };
+                if (type === 'GET' || body) { options.dataType = 'json'; }
+                if (body) {
+                    options.data = JSON.stringify(body);
+                    options.contentType = 'application/json';
+                }
+                return ApiClient.ajax(options);
+            }
+
+            // A picture over its stand-in, which shows until the picture loads or if it can't.
+            function picture(url, standIn, isCover) {
+                var box = make('div', 'nuPicture' + (isCover ? ' nuCover' : ''), standIn);
+                box.setAttribute('aria-hidden', 'true');
+                if (url) {
+                    var img = make('img');
+                    img.alt = '';
+                    img.loading = 'lazy';
+                    img.addEventListener('error', function () { img.remove(); });
+                    img.src = url;
+                    box.appendChild(img);
+                }
+                return box;
+            }
+
+            // ---- Users ------------------------------------------------------------------
+
+            function initials(name) {
+                var words = name.trim().split(/\s+/);
+                var letters = Array.from(words[0]).slice(0, 1);
+                if (words.length > 1) { letters.push(Array.from(words[words.length - 1])[0]); }
+                return letters.join('').toUpperCase();
+            }
+
+            function accessSwitch(user, field, label, note) {
+                var wrap = make('label', 'nuSwitch');
+                var input = make('input');
+                input.type = 'checkbox';
+                input.setAttribute('role', 'switch');
+                input.setAttribute('aria-label', label + ' for ' + user.Name);
+                input.checked = user[field];
+
+                // Not `disabled` while saving: that would drop keyboard focus.
+                input.addEventListener('click', function (e) {
+                    if (input.getAttribute('aria-busy') === 'true') { e.preventDefault(); }
+                });
+                input.addEventListener('change', function () {
+                    var wanted = input.checked;
+                    var change = {};
+                    change[field] = wanted;
+                    input.setAttribute('aria-busy', 'true');
+                    say(note, '');
+                    state.saving++;
+                    request('POST', 'users/' + user.UserId, change).then(function (saved) {
+                        // Only this field: another switch of this person may still be saving.
+                        user[field] = saved[field];
+                        input.checked = saved[field];
+                        input.removeAttribute('aria-busy');
+                        state.saving--;
+                        state.saves++;
+                        if (!state.saving && state.usersOwed) { loadUsers(); }
+                    }, function () {
+                        state.saving--;
+                        input.checked = !wanted;
+                        input.removeAttribute('aria-busy');
+                        say(note, 'Couldn\'t save “' + label + '”. Try again in a moment.', true);
+                        // A list still owed waits for the next save, as rebuilt rows would lose the
+                        // note; with no rows on show, nothing else would ever load it.
+                        if (!state.saving && state.usersOwed && el('#NuUsers').hidden) { loadUsers(); }
+                    });
+                });
+
+                wrap.appendChild(input);
+                wrap.appendChild(make('span', '', label));
+                return wrap;
+            }
+
+            function userRow(user, list) {
+                var row = make('li', 'nuRow');
+                row.appendChild(picture(
+                    user.ImageTag ? ApiClient.getUrl('UserImage', { userId: user.UserId, tag: user.ImageTag }) : null,
+                    initials(user.Name)));
+
+                var text = make('div', 'nuText');
+                text.appendChild(make('div', 'nuName', user.Name));
+                if (user.IsDisabled) { text.appendChild(make('div', 'nuDetail', 'Disabled in Jellyfin')); }
+                row.appendChild(text);
+
+                var note = make('div', 'nuNote');
+                note.setAttribute('role', 'status');
+                var switches = make('div', 'nuSwitches');
+                switches.appendChild(accessSwitch(user, 'AllowExplicit', 'Explicit songs', note));
+                if (list.AlbumRequestsAvailable) {
+                    switches.appendChild(accessSwitch(user, 'RequestAlbums', 'Request albums', note));
+                }
+                if (list.SongRequestsAvailable) {
+                    switches.appendChild(accessSwitch(user, 'RequestSongs', 'Request songs', note));
+                }
+                row.appendChild(switches);
+
+                if (user.JellyfinBlocksExplicit) {
+                    var warning = make('div', 'nuNote',
+                        'Jellyfin\'s own parental controls also block the Explicit tag for ' + user.Name +
+                        ', so Jellyfin refuses downloads and likes of approved songs. Remove it under Users › ' +
+                        user.Name + ' › Parental Control: Nori follows the switch here.');
+                    warning.setAttribute('data-state', 'warn');
+                    row.appendChild(warning);
+                }
+                row.appendChild(note);
+                return row;
+            }
+
+            function requestsNote(list) {
+                if (!list.AlbumRequestsAvailable && !list.SongRequestsAvailable) {
+                    return 'To let people request music, set up Lidarr or SoulSync in the NoriSync settings.';
+                }
+                return 'Turning requests off leaves the requests a person has already made in place.';
+            }
+
+            function loadUsers() {
+                var seq = ++state.usersSeq;
+                var saves = state.saves;
+                state.usersOwed = false;
+                var rows = el('#NuUsers');
+                el('#NuRetry').hidden = true;
+                if (rows.hidden) { say(el('#NuUsersMessage'), 'Loading…'); }
+
+                request('GET', 'users').then(function (list) {
+                    if (seq !== state.usersSeq) { return; }
+                    // Read before a switch was saved, the list would put it back.
+                    if (state.saving) { state.usersOwed = true; return; }
+                    if (saves !== state.saves) { return loadUsers(); }
+                    rows.textContent = '';
+                    list.Users.forEach(function (user) { rows.appendChild(userRow(user, list)); });
+                    rows.hidden = list.Users.length === 0;
+                    say(el('#NuUsersMessage'), list.Users.length ? '' : 'Everyone on this server is an administrator.');
+                    el('#NuRequestsNote').hidden = list.Users.length === 0;
+                    el('#NuRequestsNote').textContent = requestsNote(list);
+                }).catch(function () {
+                    if (seq !== state.usersSeq) { return; }
+                    rows.hidden = true;
+                    say(el('#NuUsersMessage'), 'Couldn\'t load the users: the Jellyfin server didn\'t answer.', true);
+                    el('#NuRetry').hidden = false;
+                });
+            }
+
+            // ---- Approved songs ---------------------------------------------------------
+
+            // The plugin writes ids with dashes, Jellyfin without.
+            function idKey(id) {
+                return String(id).replace(/-/g, '').toLowerCase();
+            }
+
+            // What a song's row shows.
+            function describe(id, item) {
+                if (!item) { return { name: 'Not in your library', detail: id, cover: null }; }
+                var cover = null;
+                if (item.ImageTags && item.ImageTags.Primary) {
+                    cover = { id: item.Id, tag: item.ImageTags.Primary };
+                } else if (item.AlbumId && item.AlbumPrimaryImageTag) {
+                    cover = { id: item.AlbumId, tag: item.AlbumPrimaryImageTag };
+                }
+                return {
+                    name: item.Name,
+                    detail: [(item.Artists || []).join(', ') || item.AlbumArtist, item.Album].filter(Boolean).join(' · '),
+                    cover: cover
+                };
+            }
+
+            function songRow(song) {
+                var shown = describe(song.id, song.item);
+                var row = make('li', 'nuRow');
+                row.appendChild(picture(
+                    shown.cover ? ApiClient.getUrl('Items/' + shown.cover.id + '/Images/Primary', { tag: shown.cover.tag, fillWidth: 96, fillHeight: 96, quality: 90 }) : null,
+                    '♪', true));
+
+                var text = make('div', 'nuText');
+                text.appendChild(make('div', 'nuName', shown.name));
+                if (shown.detail) { text.appendChild(make('div', 'nuDetail', shown.detail)); }
+                row.appendChild(text);
+
+                var note = make('div', 'nuNote');
+                note.setAttribute('role', 'status');
+                var button = make('button', 'raised emby-button');
+                button.type = 'button';
+                var action = make('span');
+                button.appendChild(action);
+                var isApproved;
+                button.addEventListener('click', function () {
+                    // Not `disabled` while saving: that would drop keyboard focus.
+                    if (button.getAttribute('aria-busy') === 'true') { return; }
+                    button.setAttribute('aria-busy', 'true');
+                    say(note, '');
+                    setApproval(song.id, song.item, !isApproved).catch(function () {
+                        say(note, 'The server didn\'t take the change. Try again in a moment.', true);
+                    }).then(function () {
+                        button.removeAttribute('aria-busy');
+                    });
+                });
+                row.appendChild(button);
+                row.appendChild(note);
+
+                return {
+                    key: rowKey(song),
+                    node: row,
+                    button: button,
+                    showApproved: function (approved) {
+                        isApproved = approved;
+                        action.textContent = approved ? 'Remove' : 'Approve';
+                        button.setAttribute('aria-label', action.textContent + ' ' + shown.name);
+                    }
+                };
+            }
+
+            function rowKey(song) {
+                return idKey(song.id) + JSON.stringify(describe(song.id, song.item));
+            }
+
+            // Shows `songs` in `rows`, keeping the row of a song already there: a rebuilt one
+            // loses its error, a save under way and keyboard focus. Returns the rows shown.
+            function showSongs(rows, shown, songs, isApproved) {
+                var kept = {};
+                shown.forEach(function (row) { kept[row.key] = row; });
+                var next = songs.map(function (song) { return kept[rowKey(song)] || songRow(song); });
+
+                var focused = shown.findIndex(function (row) { return row.node.contains(document.activeElement); });
+                var losesFocus = focused !== -1 && next.indexOf(shown[focused]) === -1;
+                // Gone rows first, so the rest are in place already: moving a node drops its focus.
+                shown.forEach(function (row) { if (next.indexOf(row) === -1) { row.node.remove(); } });
+                next.forEach(function (row, i) {
+                    row.showApproved(isApproved(songs[i]));
+                    if (rows.children[i] !== row.node) { rows.insertBefore(row.node, rows.children[i] || null); }
+                });
+                rows.hidden = next.length === 0;
+                if (losesFocus) {
+                    (next.length ? next[Math.min(focused, next.length - 1)].button : el('#NuApprovedTitle')).focus();
+                }
+                return next;
+            }
+
+            function setApproval(id, item, isApproved) {
+                return request(isApproved ? 'PUT' : 'DELETE', 'explicit/approved/' + id).then(function () {
+                    // With the list never read, this song alone would show as all of it. Its row
+                    // still says what was saved, should the list fail again.
+                    if (!state.approved) {
+                        state.approvals[idKey(id)] = isApproved;
+                        renderResults();
+                        loadApproved();
+                        return;
+                    }
+                    var others = state.approved.filter(function (song) { return idKey(song.id) !== idKey(id); });
+                    state.approved = isApproved ? [{ id: id, item: item }].concat(others) : others;
+                    renderApproved();
+                    renderResults();
+                    // Read before this change, a list still on its way would undo it on screen.
+                    if (state.approvedReading) { loadApproved(); }
+                });
+            }
+
+            function renderApproved() {
+                state.approvedRows = showSongs(el('#NuApproved'), state.approvedRows, state.approved, function () { return true; });
+                el('#NuApprovedTitle').textContent = 'Approved' + (state.approved.length ? ' (' + state.approved.length + ')' : '');
+                say(el('#NuApprovedMessage'), state.approved.length ? '' : 'No songs approved yet.');
+            }
+
+            function readItems(ids) {
+                var batches = [];
+                for (var i = 0; i < ids.length; i += IDS_PER_REQUEST) {
+                    batches.push(ApiClient.getItems(ApiClient.getCurrentUserId(), {
+                        Ids: ids.slice(i, i + IDS_PER_REQUEST).join(','),
+                        EnableTotalRecordCount: false
+                    }));
+                }
+                return Promise.all(batches).then(function (results) {
+                    var byId = {};
+                    results.forEach(function (result) {
+                        result.Items.forEach(function (item) { byId[idKey(item.Id)] = item; });
+                    });
+                    return byId;
+                });
+            }
+
+            function loadApproved() {
+                var seq = ++state.approvedSeq;
+                state.approvedReading = true;
+                if (!state.approved) { say(el('#NuApprovedMessage'), 'Loading…'); }
+
+                request('GET', 'explicit/approved').then(function (list) {
+                    return readItems(list.TrackIds).then(function (byId) {
+                        if (seq !== state.approvedSeq) { return; }
+                        state.approvedReading = false;
+                        state.approved = list.TrackIds.map(function (id) { return { id: id, item: byId[idKey(id)] }; });
+                        renderApproved();
+                        renderResults();
+                    });
+                }).catch(function () {
+                    if (seq !== state.approvedSeq) { return; }
+                    state.approvedReading = false;
+                    say(el('#NuApprovedMessage'), 'Couldn\'t load the approved songs. Open this page again to retry.', true);
+                });
+            }
+
+            // ---- Finding a song ---------------------------------------------------------
+
+            function renderResults() {
+                var approved = state.approved ? {} : state.approvals;
+                (state.approved || []).forEach(function (song) { approved[idKey(song.id)] = true; });
+                var songs = state.results.map(function (item) { return { id: item.Id, item: item }; });
+                state.resultRows = showSongs(el('#NuResults'), state.resultRows, songs, function (song) {
+                    return approved[idKey(song.id)] === true;
+                });
+            }
+
+            // Every explicit song, read once per visit and matched here. Jellyfin's own search can't
+            // do it: 12.x keeps only about 3 × Limit title matches before it applies the tag filter,
+            // so a common word loses explicit songs.
+            function explicitSongs() {
+                if (!state.songs) {
+                    var read = ApiClient.getItems(ApiClient.getCurrentUserId(), {
+                        IncludeItemTypes: 'Audio',
+                        Tags: 'Explicit',
+                        Recursive: true,
+                        SortBy: 'SortName',
+                        EnableUserData: false,
+                        EnableImageTypes: 'Primary',
+                        EnableTotalRecordCount: false
+                    }).then(function (result) {
+                        return result.Items.map(function (item) {
+                            return { item: item, text: searchable([item.Name, item.Album, item.AlbumArtist].concat(item.Artists || []).join(' ')) };
+                        });
+                    });
+                    state.songs = read;
+                    read.catch(function () {
+                        // Read again at the next search.
+                        if (state.songs === read) { state.songs = null; }
+                    });
+                }
+                return state.songs;
+            }
+
+            // As a keyboard types it: MusicBrainz writes “Don’t” and “Jay‐Z” with their own characters.
+            function searchable(text) {
+                return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[\u2018\u2019\u201b\u02bc\u2032\u00b4`]/g, '\'')
+                    .replace(/[\u201c\u201d\u201f\u2033]/g, '"')
+                    .replace(/[\u2010-\u2015\u2212]/g, '-')
+                    .replace(/\u2026/g, '...')
+                    .toLowerCase();
+            }
+
+            function search() {
+                clearTimeout(state.searchTimer);
+                var term = el('#NuSearch').value.trim();
+                var seq = ++state.searchSeq;
+                if (!term) {
+                    state.results = [];
+                    renderResults();
+                    say(el('#NuSearchMessage'), '');
+                    return;
+                }
+
+                if (!state.results.length) { say(el('#NuSearchMessage'), 'Searching…'); }
+                explicitSongs().then(function (songs) {
+                    if (seq !== state.searchSeq) { return; }
+                    var words = searchable(term).split(/\s+/);
+                    var matches = songs.filter(function (song) {
+                        return words.every(function (word) { return song.text.indexOf(word) !== -1; });
+                    });
+                    state.results = matches.slice(0, SEARCH_LIMIT).map(function (song) { return song.item; });
+                    renderResults();
+                    say(el('#NuSearchMessage'),
+                        !matches.length ? 'No explicit songs match “' + term + '”. Only songs tagged Explicit in Jellyfin are listed.'
+                            : matches.length > SEARCH_LIMIT ? 'The first ' + SEARCH_LIMIT + ' of ' + matches.length + '. Type more to narrow it down.'
+                            : '');
+                }).catch(function () {
+                    if (seq !== state.searchSeq) { return; }
+                    state.results = [];
+                    renderResults();
+                    say(el('#NuSearchMessage'), 'Couldn\'t search: the Jellyfin server didn\'t answer.', true);
+                });
+            }
+
+            el('#NuSearch').addEventListener('input', function () {
+                clearTimeout(state.searchTimer);
+                state.searchTimer = setTimeout(search, 300);
+            });
+            el('#NuSearch').addEventListener('keydown', function (e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    search();
+                }
+            });
+            el('#NuRetry').addEventListener('click', loadUsers);
+
+            page.addEventListener('pageshow', function () {
+                state.songs = null;
+                loadUsers();
+                loadApproved();
+            });
+        })();
+        </script>
+    </div>
+</body>
+</html>

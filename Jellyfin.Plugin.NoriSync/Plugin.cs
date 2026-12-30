@@ -168,6 +168,11 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
             {
                 Name = "NoriSyncArtwork",
                 EmbeddedResourcePath = string.Format(CultureInfo.InvariantCulture, "{0}.Configuration.artworkManager.html", GetType().Namespace)
+            },
+            new PluginPageInfo
+            {
+                Name = "NoriSyncUsers",
+                EmbeddedResourcePath = string.Format(CultureInfo.InvariantCulture, "{0}.Configuration.usersManager.html", GetType().Namespace)
             }
         ];
     }

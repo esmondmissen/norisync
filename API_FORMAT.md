@@ -1177,7 +1177,7 @@ is null when Jellyfin reports none. Older plugins answer 404.
 
 Admin only (`RequiresElevation`), JSON, offered when `/info`'s `Features` holds `"userAccess"`.
 What an administrator lets each other user do in Nori: play explicit tracks, request albums,
-request songs. Stored in the plugin's own database (`useraccess.db`), never the plugin
+request songs. Nori's Settings › Users and the plugin's own Manage Users page both use these routes. Stored in the plugin's own database (`useraccess.db`), never the plugin
 configuration, so saving the settings page can't reset it. An administrator may always do
 everything and can't be restricted.
 

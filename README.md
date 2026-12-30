@@ -75,7 +75,7 @@ through the plugin. Inactive until both the base URL and API key are set.
 | --- | --- | --- |
 | `LidarrBaseUrl` | *(empty)* | Lidarr instance URL, e.g. `http://lidarr:8686`. Empty disables the integration |
 | `LidarrApiKey` | *(empty)* | Sent as `X-Api-Key` on every upstream call |
-| `LidarrRequireAdmin` | `true` | Require an administrator account for requests — albums and artists (Lidarr or SoulSync) and songs (SoulSync). Search and cover lookups are always available to authenticated users |
+| `LidarrRequireAdmin` | `true` | Require an administrator account for requests — albums and artists (Lidarr or SoulSync) and songs (SoulSync). The default for anyone not set under Manage Users (below). Search and cover lookups are always available to authenticated users |
 | `LidarrRootFolderPath` | *(empty)* | Root folder used when adding new artists; picked from Lidarr's `/rootfolder` list in the config UI |
 | `LidarrQualityProfileId` | `0` | Quality profile used when adding new artists/albums; picked in the config UI |
 | `LidarrMetadataProfileId` | `0` | Metadata profile used when adding new artists; picked in the config UI |
@@ -98,6 +98,15 @@ again on its own when nothing is found. Inactive until the URL and API key are s
 Album requests through SoulSync use its Lidarr-compatible API, so they work like Lidarr's
 except for the interactive release picker (SoulSync has no release list). Song requests
 need only SoulSync's own API. See `API_FORMAT.md` §3.16 and §3.21.
+
+### Users
+
+**Manage Users**, linked from the plugin settings, sets what each person who isn't an
+administrator may do in Nori: play explicit songs, request albums, request songs (the request
+switches show once Lidarr or SoulSync is set up). It also holds the explicit songs approved for
+everyone, with a search over the songs tagged `Explicit`. Nori's own Settings › Users changes
+the same settings. They save as they're made, in the plugin's database rather than its
+configuration. See `API_FORMAT.md` §3.23.
 
 ### Animated artwork
 

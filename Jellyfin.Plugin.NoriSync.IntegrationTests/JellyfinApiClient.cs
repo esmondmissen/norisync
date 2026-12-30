@@ -206,6 +206,25 @@ public sealed class JellyfinApiClient : IDisposable
         throw new TimeoutException($"Library never reached {minimum} audio items within {timeout}");
     }
 
+    /// <summary>
+    /// Waits for the library scan to end. The tracks are listed well before it does: it still looks
+    /// the artists up on MusicBrainz, which can take longer than any "nothing changed" window, then
+    /// saves every item again.
+    /// </summary>
+    public async Task WaitForLibraryScanAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        var idle = 0;
+        while (idle < 3)
+        {
+            var scan = (await ListScheduledTasksAsync(cts.Token)).Single(t => t.Key == "RefreshLibrary");
+            // A scan just asked for may not have started yet: idle has to last.
+            idle = scan.State == "Idle" && scan.LastExecutionResult is not null ? idle + 1 : 0;
+            await Task.Delay(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+    }
+
     private sealed record ItemsResponse(
         [property: JsonPropertyName("TotalRecordCount")] int TotalRecordCount);
 

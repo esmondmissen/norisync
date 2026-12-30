@@ -85,6 +85,8 @@ public sealed class JellyfinFixture : IAsyncLifetime
 
         _container = new ContainerBuilder(image)
             .WithPortBinding(8096, assignRandomHostPort: true)
+            // Refused at once: the scan looks the seeded artist up, and waits on a slow answer.
+            .WithExtraHost("musicbrainz.org", "127.0.0.1")
             .WithBindMount(configDir, "/config")
             .WithBindMount(cacheDir, "/cache")
             .WithBindMount(Path.GetDirectoryName(mediaDir)!, "/media")
@@ -103,8 +105,11 @@ public sealed class JellyfinFixture : IAsyncLifetime
             await Client.WaitForHttpReadyAsync(TimeSpan.FromMinutes(1), cts.Token);
             await Client.CompleteStartupWizardAsync(AdminUser, AdminPass, cts.Token);
 
+            // Finishing the wizard starts a scan, and a library added while it runs may never get its own.
+            await Client.WaitForLibraryScanAsync(TimeSpan.FromMinutes(1), cts.Token);
             await Client.AddMusicLibraryAsync("/media/music", cts.Token);
             await Client.WaitForAudioItemsAsync(minimum: 3, TimeSpan.FromMinutes(2), cts.Token);
+            await Client.WaitForLibraryScanAsync(TimeSpan.FromMinutes(2), cts.Token);
         }
         catch
         {
